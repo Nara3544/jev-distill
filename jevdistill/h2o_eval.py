@@ -4,7 +4,8 @@
 - 画像の問い（data/screens の対照ペア）: 正答率・Brier・ECE・NLL に加えて
     pair_acc       … 対照ペアの両方に正解した割合（画像を読まずに当てることはできない）
     blind_acc      … 画像を同じ大きさの無地に差し替えたときの正答率（文字だけで当てられていないかの確認。低いほどよい）
-    image_gain     … acc - blind_acc（画像を読んだことで上がった分）
+    image_gain     … 全行に白紙対照がある場合だけ、同じ行での正答率差。欠けている場合は null。
+    paired_image_gain … 白紙対照がある行だけで計算した正答率差（blind_n も併記）。
   を、未見のひな形（heldout_template）と未見の書体（font）に分けても出す。
 - 速さ: 1問ごとの処理時間（前処理＋前向き計算。HTTP は含まない）を、毎回ちがう入力で測り、種類別の p50/p95 を出す。
 - メモリ: プロセスの phys_footprint の区間最大値（jevdistill/memory.py）。
@@ -15,6 +16,7 @@ import math
 import os
 import re
 import statistics
+import tempfile
 import time
 from collections import defaultdict
 
@@ -95,12 +97,21 @@ def blank_like(path, blank_dir):
 
     from .h2o_student import resolve
 
-    im = Image.open(resolve(path))
-    w, h = im.size
+    with Image.open(resolve(path)) as im:
+        w, h = im.size
     os.makedirs(blank_dir, exist_ok=True)
     dst = os.path.join(blank_dir, f"blank_{w}x{h}.png")
     if not os.path.exists(dst):
-        Image.new("RGB", (w, h), (255, 255, 255)).save(dst)
+        # Atomically publish complete bytes; a successful cache hit never sees
+        # an interrupted writer's half-PNG. The CLI supplies a fresh directory.
+        with tempfile.NamedTemporaryFile(dir=blank_dir, suffix=".png", delete=False) as f:
+            tmp = f.name
+        try:
+            Image.new("RGB", (w, h), (255, 255, 255)).save(tmp)
+            os.replace(tmp, dst)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
     return dst
 
 
@@ -144,9 +155,14 @@ def summarize_images(recs):
         out["pairs"] = len(full)
         out["pair_acc"] = sum(all(v) for v in full) / len(full) if full else None
         bl = [r for r in rs if "p_blind" in r]
+        out["blind_n"] = len(bl)
         if bl:
             out["blind_acc"] = sum(correct(r["p_blind"], r["row"]["gold"]) for r in bl) / len(bl)
-            out["image_gain"] = out["acc"] - out["blind_acc"]
+            out["image_acc_on_blind_rows"] = sum(correct(r["p"], r["row"]["gold"]) for r in bl) / len(bl)
+            out["paired_image_gain"] = out["image_acc_on_blind_rows"] - out["blind_acc"]
+        # image_gain describes this entire block. Incomplete controls don't
+        # measure that quantity; expose the paired-subset metric separately.
+        out["image_gain"] = out.get("paired_image_gain") if bl and len(bl) == len(rs) else None
         return out
 
     res["image"] = block(done)
