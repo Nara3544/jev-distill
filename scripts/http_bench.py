@@ -12,6 +12,7 @@ import argparse
 import base64
 import io
 import json
+import math
 import os
 import re
 import statistics
@@ -91,14 +92,83 @@ def image_data_url(path):
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def timed_case(name, url, body, repeats, warmup, pid):
-    for _ in range(warmup):
-        post(url, body)
+def validate_response(body, payload, *, expected_returned_model=None):
+    """Guard the H2O/Clef benchmark's shared object-keyed response shape.
+
+    This is not verification of the model weights: for example, Clef may echo
+    the model field from the request. Repository serve.py has a different API.
+    """
+    if not isinstance(payload, dict) or "error" in payload:
+        raise ValueError("expected a SystemOne response without top-level error")
+    model = payload.get("model")
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("missing response model field")
+    if expected_returned_model is not None and model != expected_returned_model:
+        raise ValueError("response model field changed or differs from --expect-returned-model")
+    questions, answers = body["questions"], payload.get("answers")
+    if not isinstance(answers, dict) or set(answers) != set(questions):
+        raise ValueError("answers must match the SystemOne question keys (not serve.py's list API)")
+
+    def number(x):
+        return type(x) is int or type(x) is float and math.isfinite(x)
+
+    def probability(x):
+        return number(x) and 0 <= x <= 1
+
+    for key, question in questions.items():
+        a = answers[key]
+        typ = question["type"]
+        if not isinstance(a, dict) or "error" in a or a.get("type") != typ:
+            raise ValueError(f"question {key!r}: unexpected answer type or error response")
+        if typ == "noul":
+            if not probability(a.get("noul")):
+                raise ValueError(f"question {key!r}: missing or invalid yes/no probability")
+            continue
+        criteria = question.get("criteria")
+        opts = (set(criteria) if typ == "choice" and isinstance(criteria, dict)
+                else {str(i) for i in range(len(criteria))} if typ == "score" and isinstance(criteria, list)
+                else None)
+        probs = a.get("probabilities")
+        if not opts or not isinstance(probs, dict) or set(probs) != opts or not all(map(probability, probs.values())):
+            raise ValueError(f"question {key!r}: missing or invalid choice/score probabilities")
+        # Clef rounds each answer probability to four decimal places; don't
+        # mistake rounding for a wrong contract or infer decisions from ties.
+        if not math.isclose(math.fsum(probs.values()), 1.0, rel_tol=0, abs_tol=0.00005 * len(opts) + 1e-8):
+            raise ValueError(f"question {key!r}: probabilities do not sum to one")
+        if typ == "choice" and (not isinstance(a.get("choice"), str) or a["choice"] not in opts):
+            raise ValueError(f"question {key!r}: unexpected selected option")
+        if typ == "score" and (not number(a.get("score")) or not 0 <= a["score"] <= len(opts) - 1 + 1e-8):
+            raise ValueError(f"question {key!r}: missing or invalid score")
+    return model
+
+
+class ResponseCheck:
+    """Keep the returned model field consistent across all cases in one run."""
+
+    def __init__(self, expected_returned_model=None):
+        self.model = expected_returned_model
+
+    def check(self, body, payload):
+        self.model = validate_response(body, payload, expected_returned_model=self.model)
+
+
+def timed_case(name, url, body, repeats, warmup, pid, checker=None):
+    checker = checker or ResponseCheck()
+    for i in range(warmup):
+        try:
+            checker.check(body, post(url, body))
+        except ValueError as e:
+            raise ValueError(f"{name}: warmup {i + 1}: {e}") from None
     times, last = [], None
-    for _ in range(repeats):
+    for i in range(repeats):
         t0 = time.perf_counter()
         last = post(url, body)
-        times.append((time.perf_counter() - t0) * 1000)
+        elapsed = (time.perf_counter() - t0) * 1000
+        try:
+            checker.check(body, last)
+        except ValueError as e:
+            raise ValueError(f"{name}: trial {i + 1}: {e}") from None
+        times.append(elapsed)
     res = {
         "case": name,
         "repeats": repeats,
@@ -132,27 +202,42 @@ def main():
     ap.add_argument("--repeats", type=int, default=20)
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--extra", default="{}", help='全リクエストに足す項目（例: {"attention_mode": "one-way"}）')
+    ap.add_argument("--expect-returned-model", help="要求に対し返る model 表記（重みの検証ではない）")
     args = ap.parse_args()
+    if args.expect_returned_model is not None and not args.expect_returned_model.strip():
+        ap.error("--expect-returned-model は空白だけにできません")
+    if args.repeats <= 0 or args.warmup < 0:
+        ap.error("--repeats は正、--warmup は非負で指定してください")
     extra = json.loads(args.extra)
+    if not isinstance(extra, dict) or {"state", "questions", "images"} & extra.keys():
+        ap.error("--extra は設定だけを指定するオブジェクトです（state, questions, images は上書き不可）")
+    checker = ResponseCheck(args.expect_returned_model)
 
     def body(d):
         return {"model": "bench", **d, **extra}
 
     cases = [
         timed_case("文字・短い（約100字、問3つ）", args.url,
-                   body({"state": SHORT_STATE, "questions": QUESTIONS}), args.repeats, args.warmup, args.pid),
+                   body({"state": SHORT_STATE, "questions": QUESTIONS}), args.repeats, args.warmup, args.pid, checker),
         timed_case("文字・長い（約3,000字、問3つ）", args.url,
-                   body({"state": long_state(), "questions": QUESTIONS}), args.repeats, args.warmup, args.pid),
+                   body({"state": long_state(), "questions": QUESTIONS}), args.repeats, args.warmup, args.pid, checker),
         timed_case("画像1枚（問3つ）", args.url,
                    body({"state": {"task": "Review the attached image."}, "images": [image_data_url(args.image)],
-                         "questions": IMAGE_QUESTIONS}), args.repeats, args.warmup, args.pid),
+                         "questions": IMAGE_QUESTIONS}), args.repeats, args.warmup, args.pid, checker),
     ]
 
     ja, correct, ja_times = [], 0, []
     for label, state, q, gold in JA_ITEMS:
         t0 = time.perf_counter()
-        ans = post(args.url, body({"state": state, "questions": {"q": q}}))["answers"]["q"]
-        ja_times.append((time.perf_counter() - t0) * 1000)
+        request = body({"state": state, "questions": {"q": q}})
+        res = post(args.url, request)
+        elapsed = (time.perf_counter() - t0) * 1000
+        try:
+            checker.check(request, res)
+        except ValueError as e:
+            raise ValueError(f"日本語 {label}: {e}") from None
+        ans = res["answers"]["q"]
+        ja_times.append(elapsed)
         ok, got = judge(q, gold, ans)
         correct += ok
         ja.append({"item": label, "gold": gold, "got": got, "ok": ok, "answer": ans})
@@ -163,6 +248,7 @@ def main():
         "name": args.name,
         "url": args.url,
         "extra": extra,
+        "returned_model_field": checker.model,
         "footprint_peak_mb": peak_footprint_mb(args.pid),
         "cases": cases,
         "japanese": {"correct": correct, "total": len(JA_ITEMS),
@@ -176,4 +262,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as e:
+        raise SystemExit(f"測定中止: {e}") from None
