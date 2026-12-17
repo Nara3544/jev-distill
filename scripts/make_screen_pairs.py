@@ -7,6 +7,8 @@
   data/screens/train.jsonl, data/screens/eval.jsonl と data/screens/<split>/*.png
   各行: id, pair_id, template, split, images（ROOT からの相対パス）, state, q（shim の問い）, type, gold（shim の順）
 
+ペアの両側では、サイズ・テーマ・書体・アプリ名などの背景を共有する。
+全分割を通して同じ画像（サイズと RGB 画素が一致）が出たら、ペアごと作り直す。
 未見の条件: eval は別の乱数で作り、さらに
   - train に無いひな形（toggle, banner）を eval だけに入れる
   - eval の半分は train で使わない書体（ヒラギノ丸ゴ）で描く
@@ -17,9 +19,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
+import tempfile
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -49,6 +53,7 @@ class Canvas:
         self.s = self.w / 960
         self.f = lambda px: ImageFont.truetype(ff, max(10, int(px * self.s)))
         self.rng = rng
+        self.app = rng.choice(APPS)
 
     def chrome(self, title):
         t = self.theme
@@ -86,7 +91,7 @@ def S(c, v):
 
 # ---------------------------------------------------------------- ひな形（各 variant で正解が変わる）
 def t_save_result(c, v):
-    c.chrome(c.rng.choice(APPS))
+    c.chrome(c.app)
     x0, y0 = S(c, 200), S(c, 150)
     c.panel([x0, y0, c.w - x0, y0 + S(c, 220)])
     if v == 0:
@@ -104,7 +109,7 @@ def t_save_result(c, v):
 
 
 def t_send_enabled(c, v):
-    c.chrome(c.rng.choice(APPS) + " ― 申請フォーム")
+    c.chrome(c.app + " ― 申請フォーム")
     c.panel([S(c, 120), S(c, 80), c.w - S(c, 120), c.h - S(c, 60)])
     c.field(S(c, 160), S(c, 110), S(c, 400), "件名", "出張旅費の精算")
     c.field(S(c, 160), S(c, 200), S(c, 400), "金額（円）", "" if v == 1 else "12,400")
@@ -125,7 +130,7 @@ FIELDS = [("name", "氏名", "山田 太郎", "氏名を入力してください
 
 
 def t_error_field(c, v, pair_sel):
-    c.chrome(c.rng.choice(APPS) + " ― 登録")
+    c.chrome(c.app + " ― 登録")
     c.panel([S(c, 120), S(c, 70), c.w - S(c, 120), c.h - S(c, 40)])
     bad = pair_sel[v]
     for i, (_k, lab, val, err) in enumerate(FIELDS):
@@ -138,7 +143,7 @@ def t_error_field(c, v, pair_sel):
 
 
 def t_consent(c, v):
-    c.chrome(c.rng.choice(APPS) + " ― 利用開始")
+    c.chrome(c.app + " ― 利用開始")
     c.panel([S(c, 160), S(c, 120), c.w - S(c, 160), S(c, 420)])
     c.text((S(c, 200), S(c, 150)), "ご利用の前に", 22)
     c.text((S(c, 200), S(c, 195)), "利用規約とプライバシーポリシーをお読みください。", 15, c.theme["sub"])
@@ -158,7 +163,7 @@ BUTTONS = [("save", "保存", BLUE), ("discard", "保存しない", RED), ("canc
 
 
 def t_which_button(c, v, orders):
-    c.chrome(c.rng.choice(APPS))
+    c.chrome(c.app)
     x0, y0 = S(c, 180), S(c, 160)
     c.panel([x0, y0, c.w - x0, y0 + S(c, 230)])
     c.text((x0 + S(c, 30), y0 + S(c, 30)), "変更を保存しますか？", 24)
@@ -182,7 +187,7 @@ LEVELS = ["4分の1未満", "4分の1以上、半分未満", "半分以上、4�
 
 
 def t_progress(c, v, levels):
-    c.chrome(c.rng.choice(APPS) + " ― アップロード")
+    c.chrome(c.app + " ― アップロード")
     c.panel([S(c, 140), S(c, 160), c.w - S(c, 140), S(c, 360)])
     lv = levels[v]
     frac = c.rng.uniform(0.04 + 0.25 * lv, 0.21 + 0.25 * lv)
@@ -200,7 +205,7 @@ TABS = [("inbox", "受信"), ("notice", "通知"), ("settings", "設定"), ("hel
 
 
 def t_badge_tab(c, v, sel):
-    c.chrome(c.rng.choice(APPS))
+    c.chrome(c.app)
     tw = S(c, 150)
     for i, (_k, lab) in enumerate(TABS):
         x = S(c, 60) + i * (tw + S(c, 10))
@@ -219,7 +224,7 @@ def t_badge_tab(c, v, sel):
 
 
 def t_toggle(c, v):  # eval だけ
-    c.chrome(c.rng.choice(APPS) + " ― 設定")
+    c.chrome(c.app + " ― 設定")
     c.panel([S(c, 140), S(c, 120), c.w - S(c, 140), S(c, 360)])
     c.text((S(c, 180), S(c, 160)), "メール通知", 20)
     c.text((S(c, 180), S(c, 196)), "新しい申請が届いたときにメールで知らせます", 14, c.theme["sub"])
@@ -238,7 +243,7 @@ BANNERS = [("maintenance", "メンテナンスのお知らせ", BLUE, "12月20�
 
 
 def t_banner(c, v, sel):  # eval だけ
-    c.chrome(c.rng.choice(APPS))
+    c.chrome(c.app)
     k = sel[v]
     top = S(c, 60)
     if BANNERS[k][1]:
@@ -281,36 +286,80 @@ TEMPLATES = {
 HELDOUT_TEMPLATES = {"toggle", "banner"}
 
 
-def make(split, n_pairs, seed, out_root):
+# 固定レイアウトのひな形は組み合わせが有限。際限なく再試行しない。
+MAX_PAIR_ATTEMPTS = 256
+
+
+def pixel_key(img):
+    """ファイル名や PNG のメタデータを無視し、実際の RGB 画素だけで比較する。"""
+    return img.size, hashlib.sha256(img.tobytes()).digest()
+
+
+def make(split, n_pairs, seed, out_root, *, seen=None, published_root=None):
     rng = random.Random(seed)
     names = [k for k in TEMPLATES if split == "eval" or k not in HELDOUT_TEMPLATES]
+    if seen is None:
+        seen = set()
     img_dir = os.path.join(out_root, split)
+    published_dir = os.path.join(published_root if published_root is not None else out_root, split)
     os.makedirs(img_dir, exist_ok=True)
     rows = []
     for i in range(n_pairs):
         name = names[i % len(names)]
         fn, pick = TEMPLATES[name]
-        arg = pick(rng) if pick else None
         fonts = FONTS_HELDOUT if (split == "eval" and i % 2 == 1) else FONTS_TRAIN
-        state = f"{rng.choice(APPS)}のスクリーンショット。利用者の指示に沿って、画面の状態を判断する。"
         pair_id = f"{split}-{i:05d}-{name}"
-        golds = []
-        for v in (0, 1):
-            c = Canvas(random.Random(rng.random()), fonts)
-            q, gold = fn(c, v) if arg is None else fn(c, v, arg)
-            path = os.path.join(img_dir, f"{pair_id}-{v}.png")
-            c.img.save(path, optimize=True)
-            golds.append(gold)
+        for _ in range(MAX_PAIR_ATTEMPTS):
+            scene_seed = rng.getrandbits(64)
+            arg = pick(rng) if pick else None
+            variants = []
+            for v in (0, 1):
+                # 両側を同じ背景から描き始める。variant は判定対象だけ変える。
+                c = Canvas(random.Random(scene_seed), fonts)
+                q, gold = fn(c, v) if arg is None else fn(c, v, arg)
+                variants.append((c.img, c.app, q, gold))
+            (im0, app0, q0, gold0), (im1, app1, q1, gold1) = variants
+            if im0.size != im1.size or app0 != app1 or q0 != q1 or gold0 == gold1:
+                raise RuntimeError(f"対照ペアの背景・設問・正解が不整合: {pair_id}")
+            keys = {pixel_key(im0), pixel_key(im1)}
+            if len(keys) != 2 or keys & seen:
+                continue
+            break
+        else:
+            raise RuntimeError(f"{pair_id}: 重複しない対照ペアを作れなかった。生成する組数を減らしてください。")
+        seen.update(keys)
+        state = f"{app0}のスクリーンショット。利用者の指示に沿って、画面の状態を判断する。"
+        for v, (im, _app, q, gold) in enumerate(variants):
+            filename = f"{pair_id}-{v}.png"
+            im.save(os.path.join(img_dir, filename), optimize=True)
+            path = os.path.join(published_dir, filename)
             rows.append({"id": f"{pair_id}-{v}", "pair_id": pair_id, "template": name, "split": split,
                          "font": os.path.basename(fonts[0]) if len(fonts) == 1 else "train_fonts",
                          "heldout_template": name in HELDOUT_TEMPLATES,
                          "images": [os.path.relpath(path, ROOT)], "state": state, "q": q, "type": q["type"],
                          "gold": gold})
-        assert golds[0] != golds[1], pair_id
     with open(os.path.join(out_root, f"{split}.jsonl"), "w", encoding="utf-8") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
     return rows
+
+
+def build_screens(out_root, train_pairs, eval_pairs, seed):
+    out_root = os.path.abspath(out_root)
+    os.makedirs(out_root, exist_ok=True)
+    seen = set()
+    files = []
+    specs = (("train", train_pairs, seed), ("eval", eval_pairs, seed + 1))
+    # 重複などで生成に失敗しても、以前の画像と JSONL には触らない。
+    with tempfile.TemporaryDirectory(prefix=".screens-", dir=out_root) as stage:
+        for split, count, split_seed in specs:
+            rows = make(split, count, split_seed, stage, seen=seen, published_root=out_root)
+            files.extend(os.path.join(split, f"{r['id']}.png") for r in rows)
+        for split, _count, _seed in specs:
+            os.makedirs(os.path.join(out_root, split), exist_ok=True)
+        # 他の用途のファイルは消さず、生成した画像と JSONL のみ入れ替える。
+        for name in files + ["train.jsonl", "eval.jsonl"]:
+            os.replace(os.path.join(stage, name), os.path.join(out_root, name))
 
 
 def main():
@@ -320,9 +369,11 @@ def main():
     ap.add_argument("--eval-pairs", type=int, default=90)
     ap.add_argument("--seed", type=int, default=20261217)
     a = ap.parse_args()
-    for split, n, s in (("train", a.train_pairs, a.seed), ("eval", a.eval_pairs, a.seed + 1)):
-        rows = make(split, n, s, a.out)
-        print(f"{split}: {len(rows)} 問（{n} 組）→ {os.path.join(a.out, split + '.jsonl')}")
+    if a.train_pairs < 0 or a.eval_pairs < 0:
+        ap.error("組数は 0 以上を指定してください")
+    build_screens(a.out, a.train_pairs, a.eval_pairs, a.seed)
+    for split, n in (("train", a.train_pairs), ("eval", a.eval_pairs)):
+        print(f"{split}: {2 * n} 問（{n} 組）→ {os.path.join(a.out, split + '.jsonl')}")
 
 
 if __name__ == "__main__":
