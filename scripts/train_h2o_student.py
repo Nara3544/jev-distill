@@ -265,9 +265,14 @@ def main():
             holder["prep"], holder["w"] = prep, weights[kind]
             loss, g = vg()
             mx.eval(loss, g)
+            lv = float(loss.item())
+            if not math.isfinite(lv):
+                # This run may already have a usable checkpoint. Never save the
+                # current state under a previous step number on the error path.
+                log(kind="nonfinite", stage="loss", attempted_step=step)
+                sys.exit(f"step {step}: 損失が有限でない。保存済みの状態は変更していない")
             grads = g if grads is None else tree_map(lambda x, y: x + y, grads, g)
             n += 1
-            lv = float(loss.item())
             acc_loss += lv
             acc_n += 1
             acc_tok += prep["n_tokens"]
@@ -276,13 +281,13 @@ def main():
                 st._vision_cache.clear()
         if not n:
             continue
+        if not math.isfinite(acc_loss):
+            log(kind="nonfinite", stage="accumulated_loss", attempted_step=step)
+            sys.exit(f"step {step}: 累積損失が有限でない。保存済みの状態は変更していない")
         grads = tree_map(lambda x: x / n, grads)
         grads, gnorm = optim.clip_grad_norm(grads, a.clip)
         opt.update(st.model, grads)
         mx.eval(st.model.trainable_parameters(), opt.state)
-        if not math.isfinite(acc_loss):
-            save("ckpt", step - 1)
-            sys.exit(f"step {step}: 損失が有限でない。ckpt を確かめる")
         if step % 10 == 0 or step == step0 + 1 or step == a.steps:
             now = time.time()
             mem = meter.stop()
