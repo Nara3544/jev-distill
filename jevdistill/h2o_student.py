@@ -18,7 +18,6 @@ two-way（双方向）読み: 追加学習した重みは shim の起動時の�
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -29,6 +28,7 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten
 
 from .h2o_prompt import DEFAULT_MODEL, H2OPrompt, permute, row_to_question
+from .vision_cache import VisionFeatureCache, vision_feature_key
 
 LORA_KEYS_DEFAULT = (
     # full attention（8層）
@@ -56,7 +56,9 @@ def _set(obj, dotted, value):
 
 
 class H2OStudent:
-    def __init__(self, model_dir: str = DEFAULT_MODEL):
+    def __init__(
+        self, model_dir: str = DEFAULT_MODEL, *, vision_cache_entries=256, vision_cache_bytes=256 * 1024**2,
+    ):
         from mlx_vlm import load
         from transformers import AutoTokenizer
 
@@ -78,7 +80,7 @@ class H2OStudent:
         ip = self.processor.image_processor
         self.min_pixels = int(getattr(ip, "min_pixels", None) or (getattr(ip, "size", None) or {}).get("shortest_edge", 65536))
         self.lora_config = None
-        self._vision_cache: dict = {}
+        self._vision_cache = VisionFeatureCache(vision_cache_entries, vision_cache_bytes)
         self.model.eval()
 
     # ------------------------------------------------------------------ 文字
@@ -126,9 +128,10 @@ class H2OStudent:
         return cfg
 
     # ------------------------------------------------------------------ 入力の準備
-    def prepare(self, row: dict) -> dict:
+    def prepare(self, row: dict, *, cache_vision=False) -> dict:
         """共通形式の行、または画像つきの行（"q" に shim の問い、"images" に画像のパス）を、前向き計算の入力にする。
 
+        cache_vision=True のときだけ、画像処理結果のキーを計算する。
         返す dict: ids, pixel_values, grid, image_key, label_tok, T, perm, target/gold/ref（shim の順）, n_tokens
         """
         if "q" in row:
@@ -144,8 +147,9 @@ class H2OStudent:
             out = self.processor(text=[text], images=pil, return_tensors="np",
                                  max_pixels=self.max_pixels, min_pixels=self.min_pixels)
             ids = [int(x) for x in out["input_ids"][0]]
-            pv, grid = mx.array(out["pixel_values"]), mx.array(out["image_grid_thw"])
-            key = _image_key(images, self.max_pixels)
+            values, shape = out["pixel_values"], out["image_grid_thw"]
+            key = vision_feature_key(values, shape) if cache_vision and self._vision_cache.enabled else None
+            pv, grid = mx.array(values), mx.array(shape)
         else:
             text, names, labels = self.prompt.text_prompt(row.get("state", ""), q)
             ids, pv, grid, key = self.encode(text), None, None, None
@@ -164,17 +168,22 @@ class H2OStudent:
     def _image_features(self, prep):
         """画像の塔の出力（凍結）。同じ画像は1回だけ計算して使い回す（学習の速さのため。値は毎回計算と同じ）。"""
         key = prep["image_key"]
-        if key in self._vision_cache:
-            return self._vision_cache[key]
+        cached = self._vision_cache.get(key)
+        if cached is not None:
+            return cached
         vt = self.model.vision_tower
         dtype = vt.patch_embed.proj.weight.dtype
         feats, _ = vt(prep["pixel_values"].astype(dtype), prep["grid"])
         feats = mx.stop_gradient(feats)
         mx.eval(feats)
-        if len(self._vision_cache) > 512:
-            self._vision_cache.clear()
-        self._vision_cache[key] = feats
+        self._vision_cache.put(key, feats)
         return feats
+
+    def reset_vision_cache(self):
+        self._vision_cache.clear()
+
+    def vision_cache_stats(self):
+        return self._vision_cache.stats()
 
     # ------------------------------------------------------------------ 前向き計算
     def label_logits(self, prep, use_vision_cache=True):
@@ -262,18 +271,8 @@ def resolve(path):
 def _open_image(path):
     from PIL import Image
 
-    im = Image.open(resolve(path))
-    im.load()
-    return im.convert("RGB")
-
-
-def _image_key(paths, max_pixels):
-    h = hashlib.sha256(str(max_pixels).encode())
-    for p in paths:
-        p = resolve(p)
-        st = os.stat(p)
-        h.update(f"{p}|{st.st_size}|{st.st_mtime_ns}".encode())
-    return h.hexdigest()
+    with Image.open(resolve(path)) as im:
+        return im.convert("RGB")
 
 
 def entropy(p):
