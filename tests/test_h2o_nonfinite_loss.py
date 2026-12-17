@@ -13,6 +13,7 @@ from types import SimpleNamespace as NS
 
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "train_h2o_student.py"
+_UNSET = object()
 
 
 class _Scalar:
@@ -41,7 +42,17 @@ def _compile_loop(script):
         and any(isinstance(target, ast.Name) and target.id == "meter" for target in node.targets)
     )
     loop = ast.Module(body=main.body[start:], type_ignores=[])
-    return compile(loop, str(script), "exec")
+    # The vision-cache integration defines this explicit preparation argument.
+    # Derive which contract is under test from the independently selected
+    # trainer constructor, not from the call to prepare we seek to verify.
+    vision_cache_enabled = any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "H2OStudent"
+        and any(k.arg == "vision_cache_entries" for k in node.keywords)
+        for node in ast.walk(main)
+    )
+    return compile(loop, str(script), "exec"), vision_cache_enabled
 
 
 def _run(losses, *, accum=1):
@@ -54,6 +65,7 @@ def _run(losses, *, accum=1):
     calls = []
     logs = []
     pending = iter(losses)
+    code, vision_cache_enabled = _compile_loop(SCRIPT)
     # Mock last known valid on-disk artifacts. None yet exists for "final".
     saved = {"ckpt": (0, 0, 10.0), "best": (0, 0, 10.0)}
     model = NS(value=10.0, trainable_parameters=lambda: {"weight": model.value})
@@ -84,6 +96,19 @@ def _run(losses, *, accum=1):
         calls.append(("clip", optimizer.state["step"]))
         return g, _Scalar(abs(g.item()))
 
+    def prepare(row, *, cache_vision=_UNSET):
+        if vision_cache_enabled:
+            if cache_vision is not True:
+                raise AssertionError("training rows must explicitly prepare a cacheable vision key")
+        elif cache_vision is not _UNSET:
+            raise AssertionError("unexpected vision-cache argument in the original trainer")
+        return {"n_tokens": 12}
+
+    def vision_cache_stats():
+        if not vision_cache_enabled:
+            raise AssertionError("unexpected cache stats in the original trainer")
+        return {}
+
     scope = dict(
         a=NS(steps=len(losses) // accum, grad_accum=accum, max_tokens=1024,
              clip=1.0, vision_cache=0, eval_every=1, save_every=1),
@@ -93,7 +118,8 @@ def _run(losses, *, accum=1):
         st=NS(
             model=model,
             _vision_cache={},
-            prepare=lambda row: {"n_tokens": 12},
+            prepare=prepare,
+            vision_cache_stats=vision_cache_stats,
         ),
         mx=NS(eval=lambda *args: None, get_peak_memory=lambda: 0),
         opt=optimizer,
@@ -113,7 +139,7 @@ def _run(losses, *, accum=1):
         sys=NS(exit=lambda message: (_ for _ in ()).throw(SystemExit(message))),
     )
     try:
-        exec(_compile_loop(SCRIPT), scope)
+        exec(code, scope)
     except SystemExit as exc:
         return saved, calls, logs, str(exc)
     return saved, calls, logs, None
