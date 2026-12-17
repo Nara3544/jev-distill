@@ -80,6 +80,8 @@ class H2OStudent:
         self.lora_config = None
         self._vision_cache: dict = {}
         self.model.eval()
+        # Only the experimental eval path fills this cache. Embeddings must stay frozen.
+        self._label_cache = None
 
     # ------------------------------------------------------------------ 文字
     def encode(self, text: str):
@@ -90,6 +92,7 @@ class H2OStudent:
         """言語側の層に LoRA を足す。それ以外（8bit の重み、画像の塔、埋め込み）は凍結。"""
         from mlx_vlm.trainer.peft import LoRALinear
 
+        self._label_cache = None
         self.model.freeze()
         blocks = self.lm.model.layers
         idx = list(range(len(blocks))) if layers is None else list(layers)
@@ -152,9 +155,10 @@ class H2OStudent:
         if perm is None:
             perm = list(range(len(names)))
         tvec = lambda k: permute(row.get(k), perm) if row.get(k) is not None else None  # noqa: E731
+        label_ids = tuple(self.label_ids[l] for l in labels)
         return {
             "ids": ids, "pixel_values": pv, "grid": grid, "image_key": key,
-            "label_tok": mx.array([self.label_ids[l] for l in labels], dtype=mx.int32),
+            "label_tok": mx.array(label_ids, dtype=mx.int32), "label_ids": label_ids,
             "names": names, "type": q.get("type", "choice"),
             "T": self.prompt.temperature_for(q.get("type", "choice"), bool(images)),
             "perm": perm, "target": tvec("target"), "gold": tvec("gold"), "ref": tvec("ref"),
@@ -177,7 +181,47 @@ class H2OStudent:
         return feats
 
     # ------------------------------------------------------------------ 前向き計算
-    def label_logits(self, prep, use_vision_cache=True):
+    @staticmethod
+    def _label_rows(embed, ids):
+        if getattr(embed, "scales", None) is not None:
+            rows = mx.dequantize(embed.weight[ids], embed.scales[ids], embed.biases[ids],
+                                 group_size=embed.group_size, bits=embed.bits,
+                                 mode=getattr(embed, "mode", "affine"))
+        else:
+            rows = embed.weight[ids]
+        return mx.stop_gradient(rows.astype(mx.float32))
+
+    def _readout_rows(self, prep, use_label_cache):
+        """Keep the exact FP32 matrix originally used for each supported label count."""
+        embed, tok = self.embed, prep["label_tok"]
+        if not use_label_cache:
+            return self._label_rows(embed, tok)
+        if self.model.training:
+            self._label_cache = None
+            return self._label_rows(embed, tok)
+        scales = getattr(embed, "scales", None)
+        ids = prep.get("label_ids", ())
+        n = len(ids)
+        # The shim normally returns a prefix of its fixed labels. Other orders
+        # take the original path rather than inducing new cache entries.
+        if scales is None or not 1 <= n <= 8 or ids != tuple(self.label_ids.values())[:n]:
+            return self._label_rows(embed, tok)
+        spec = (embed.group_size, embed.bits, getattr(embed, "mode", "affine"))
+        # Bounded independently of the input set: sum(1..8) rows total.
+        if 36 * scales.shape[-1] * spec[0] * 4 > 1024 * 1024:
+            return self._label_rows(embed, tok)
+        weights = (embed.weight, scales, embed.biases)
+        cached = self._label_cache
+        if cached is None or not all(a is b for a, b in zip(cached[0], weights)) or cached[1] != spec:
+            cached = self._label_cache = (weights, spec, {})
+        slots = cached[2]
+        if n not in slots or slots[n][0] != ids:
+            rows = self._label_rows(embed, tok)
+            mx.eval(rows)
+            slots[n] = (ids, rows)
+        return slots[n][1]
+
+    def label_logits(self, prep, use_vision_cache=True, *, use_label_cache=False):
         """ラベルの行の logits（float32、shim の順）。facade の one-way の読み出しと同じ計算（接頭辞キャッシュなし）。"""
         input_ids = mx.array([prep["ids"]], dtype=mx.int32)
         if prep["pixel_values"] is not None:
@@ -195,18 +239,11 @@ class H2OStudent:
         cache = self.lm.make_cache()
         h = self.lm.model(input_ids, inputs_embeds=emb, cache=cache, position_ids=pos)
         hl = h[0, -1].astype(mx.float32)
-        W = self.embed
-        tok = prep["label_tok"]
-        if getattr(W, "scales", None) is not None:
-            rows = mx.dequantize(W.weight[tok], W.scales[tok], W.biases[tok], group_size=W.group_size, bits=W.bits,
-                                 mode=getattr(W, "mode", "affine"))
-        else:
-            rows = W.weight[tok]
-        return mx.stop_gradient(rows.astype(mx.float32)) @ hl
+        return self._readout_rows(prep, use_label_cache) @ hl
 
-    def predict(self, prep, use_vision_cache=False):
+    def predict(self, prep, use_vision_cache=False, *, use_label_cache=False):
         """配られる確率（shim の順、温度つき）。評価用。画像の塔は毎回計算する（本番と同じ）。"""
-        z = self.label_logits(prep, use_vision_cache=use_vision_cache)
+        z = self.label_logits(prep, use_vision_cache=use_vision_cache, use_label_cache=use_label_cache)
         p = mx.softmax(z / prep["T"])
         mx.eval(p)
         return [float(x) for x in p.tolist()]
