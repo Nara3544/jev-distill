@@ -10,33 +10,42 @@
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
 import sys
+import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_MODEL = os.path.join(ROOT, "models", "h2o-lightning-4b-8bit")
 
-_SHIM = None
+_SHIMS = {}
+_SHIM_LOCK = threading.RLock()
 
 
 def load_shim(model_dir: str = DEFAULT_MODEL):
-    """モデルに同梱の shim をモジュールとして読む（書き込みなし）。"""
-    global _SHIM
-    if _SHIM is not None:
-        return _SHIM
-    path = os.path.join(model_dir, "h2o_lightning_shim.py")
-    old = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    try:
-        spec = importlib.util.spec_from_file_location("h2o_lightning_shim_ro", path)
+    """Load the standalone prompt shim belonging to this model directory only."""
+    path = os.path.realpath(os.path.join(model_dir, "h2o_lightning_shim.py"))
+    # Protect concurrent calls here from changing the shared bytecode switch in
+    # opposite order; no sys.path changes, arbitrary sibling import rewriting, or
+    # caching a module that failed to import. Use one version per path/process.
+    with _SHIM_LOCK:
+        if path in _SHIMS:
+            return _SHIMS[path]
+        key = "h2o_lightning_shim_ro_" + hashlib.sha256(os.fsencode(path)).hexdigest()
+        spec = importlib.util.spec_from_file_location(key, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"could not load H2O prompt shim: {path}")
         mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-    finally:
-        sys.dont_write_bytecode = old
-    _SHIM = mod
-    return mod
+        old = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = old
+        _SHIMS[path] = mod
+        return mod
 
 
 class H2OPrompt:
@@ -45,7 +54,8 @@ class H2OPrompt:
     def __init__(self, model_dir: str = DEFAULT_MODEL):
         self.model_dir = model_dir
         self.shim = load_shim(model_dir)
-        cfg = json.load(open(os.path.join(model_dir, "serve_config.json"), encoding="utf-8"))
+        with open(os.path.join(model_dir, "serve_config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
         cfg["_config_dir"] = model_dir
         # 環境変数の SHIM_* で温度などが変わらないよう、空の env で読む
         self.contract = self.shim.Contract(cfg, env={})
