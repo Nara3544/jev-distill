@@ -80,10 +80,15 @@ def main():
     ap.add_argument("--eval-every", type=int, default=100)
     ap.add_argument("--save-every", type=int, default=50)
     ap.add_argument("--clip", type=float, default=1.0)
-    ap.add_argument("--vision-cache", type=int, default=256, help="画像の塔の出力を覚えておく枚数")
+    ap.add_argument("--vision-cache", type=int, default=256, help="画像特徴キャッシュの最大件数（0=無効）")
+    ap.add_argument("--vision-cache-mib", type=int, default=256, help="画像特徴の論理バイト予算（MiB、0=無効）")
+    ap.add_argument("--cache-reference-vision", action="store_true",
+                    help="一巡のみの参照生成でも画像特徴を保存する（既定は保存しない）")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--resume", action="store_true")
     a = ap.parse_args()
+    if a.vision_cache < 0 or a.vision_cache_mib < 0:
+        ap.error("画像特徴キャッシュの上限は負にできない")
 
     import mlx.core as mx
     import mlx.nn as nn
@@ -143,7 +148,7 @@ def main():
         dev_image=len(dev_image), mix=mix, sources=sorted(sources) if sources else "all")
 
     # ---------------------------------------------------------------- モデル
-    st = H2OStudent(a.model)
+    st = H2OStudent(a.model, vision_cache_entries=a.vision_cache, vision_cache_bytes=a.vision_cache_mib * 1024**2)
     layers = None
     if a.lora_layers:
         lo, hi = (int(x) for x in a.lora_layers.split("-"))
@@ -163,9 +168,10 @@ def main():
             sys.exit("再開なのに ref_cache が足りない（LoRA が学習済みなので元の H2O の確率を作り直せない）")
         st.model.eval()
         t0 = time.time()
+        ref_meter = FootprintMeter().start()
         with open(ref_path, "a", encoding="utf-8") as f:
             for i, r in enumerate(need):
-                prep = st.prepare(r)
+                prep = st.prepare(r, cache_vision=a.cache_reference_vision)
                 if prep["n_tokens"] > a.max_tokens:
                     continue
                 p = st.predict(prep, use_vision_cache=True)  # shim の順
@@ -173,7 +179,9 @@ def main():
                 f.write(json.dumps({"id": r["id"], "ref": p}) + "\n")
                 if (i + 1) % 200 == 0:
                     log(kind="ref", done=i + 1, total=len(need), s=round(time.time() - t0))
-        log(kind="ref", done=len(need), s=round(time.time() - t0))
+        log(kind="ref", done=len(need), s=round(time.time() - t0), memory=ref_meter.stop(),
+            vision_cache=st.vision_cache_stats())
+        st.reset_vision_cache()
 
     def with_ref(r):
         """ref は shim の順で持っている。prepare は row の順 → shim の順に並べ替えるので、row の順に戻して渡す。"""
@@ -259,7 +267,7 @@ def main():
                 row = with_ref(row)
                 if row is None:
                     continue
-            prep = st.prepare(row)
+            prep = st.prepare(row, cache_vision=True)
             if prep["n_tokens"] > a.max_tokens:
                 continue
             holder["prep"], holder["w"] = prep, weights[kind]
@@ -272,8 +280,6 @@ def main():
             acc_n += 1
             acc_tok += prep["n_tokens"]
             by_kind.setdefault(kind, []).append(lv)
-            if len(st._vision_cache) > a.vision_cache:
-                st._vision_cache.clear()
         if not n:
             continue
         grads = tree_map(lambda x: x / n, grads)
@@ -290,7 +296,8 @@ def main():
                 by_kind={k: sum(v) / len(v) for k, v in by_kind.items()}, grad_norm=float(gnorm.item()),
                 lr=float(sched(opt.step).item()) if hasattr(opt, "step") else None,
                 s_per_step=round((now - t_last) / (10 if step % 10 == 0 else 1), 2), tokens=acc_tok,
-                footprint_gb=mem.get("phys_footprint_peak_gb"), mlx_peak_gb=round(mx.get_peak_memory() / 1e9, 2))
+                footprint_gb=mem.get("phys_footprint_peak_gb"), memory_scope=mem.get("phys_footprint_peak_scope"),
+                mlx_peak_gb=round(mx.get_peak_memory() / 1e9, 2), vision_cache=st.vision_cache_stats())
             meter = FootprintMeter().start()
             t_last, acc_loss, acc_n, acc_tok, by_kind = now, 0.0, 0, 0, {}
         if step % a.eval_every == 0 or step == a.steps:
@@ -306,7 +313,7 @@ def main():
         if step % a.save_every == 0 or step == a.steps:
             save("ckpt", step)
     save("final", a.steps, {"best": best, "base_dev": base_dev})
-    log(kind="done", step=a.steps, best=best)
+    log(kind="done", step=a.steps, best=best, vision_cache=st.vision_cache_stats())
 
 
 if __name__ == "__main__":
