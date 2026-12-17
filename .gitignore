@@ -1,0 +1,23 @@
+# Publish only project sources and curated reports.
+/*
+!/.gitignore
+!/README.md
+!/CLEF_ON_MAC.md
+!/LICENSES.md
+!/licenses.json
+!/config.json
+!/requirements-mac*.txt
+!/scripts/
+!/jevdistill/
+!/tests/
+!/results/
+/results/*
+!/results/*-pairs.json
+!/results/*-smoke.json
+/scripts/*
+!/scripts/*.py
+!/scripts/*.sh
+/jevdistill/*
+!/jevdistill/*.py
+/tests/*
+!/tests/test_*.py

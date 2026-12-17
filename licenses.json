@@ -1,0 +1,47 @@
+{
+  "_note": "SII-Decision-27B-Training-Data の source ごとのライセンス区分（2026-12-17 調べ）。法的助言ではない。tier: ok=Apache-2.0 で配ってよいと見込める（帰属表示が要るものは NOTICE に書く） / hold=表示は可だが原典を未確認（DISTILL_PLAN.md で保留。どの policy でも all 以外は使わない） / check=たぶん可だが出どころ未確定 / sharealike=CC BY-SA を含む（重みに継承されるか解釈が割れる） / exclude=非営利・研究限定・不明。表にない source は exclude 扱い。",
+  "teacher": {"model": "Qwen/Qwen3.8-27B（SII-Decision-27B の元。train_target はこのモデルの推論後の分布）", "license": "Apache-2.0", "jev_used": false},
+  "eval_only": {"carlosxiang/JEVal": "ライセンス未整理（カードに一括ライセンスなし）。評価にだけ使い、学習・同梱・再配布はしない。点数の公表は可と見込む。"},
+  "sources": {
+    "aqua":           {"tier": "ok", "license": "Apache-2.0", "upstream": "deepmind/aqua_rat", "checked": "HFカード"},
+    "banking77":      {"tier": "ok", "license": "CC-BY-4.0", "upstream": "PolyAI/banking77", "checked": "HFカード"},
+    "case_hold":      {"tier": "hold", "license": "CC-BY-4.0", "upstream": "coastalcph/lex_glue", "checked": "HFカード", "hold_reason": "lex_glue の原典（各サブセットの元データ）の規約が未確認"},
+    "ecthr_a":        {"tier": "hold", "license": "CC-BY-4.0", "upstream": "coastalcph/lex_glue", "checked": "HFカード", "hold_reason": "lex_glue の原典（各サブセットの元データ）の規約が未確認"},
+    "ecthr_b":        {"tier": "hold", "license": "CC-BY-4.0", "upstream": "coastalcph/lex_glue", "checked": "HFカード", "hold_reason": "lex_glue の原典（各サブセットの元データ）の規約が未確認"},
+    "ledgar":         {"tier": "hold", "license": "CC-BY-4.0", "upstream": "coastalcph/lex_glue", "checked": "HFカード", "hold_reason": "lex_glue の原典（各サブセットの元データ）の規約が未確認"},
+    "scotus":         {"tier": "hold", "license": "CC-BY-4.0", "upstream": "coastalcph/lex_glue", "checked": "HFカード", "hold_reason": "lex_glue の原典（各サブセットの元データ）の規約が未確認"},
+    "unfair_tos":     {"tier": "hold", "license": "CC-BY-4.0", "upstream": "coastalcph/lex_glue", "checked": "HFカード", "hold_reason": "lex_glue の原典（各サブセットの元データ）の規約が未確認"},
+    "civil_comments": {"tier": "ok", "license": "CC0-1.0", "upstream": "google/civil_comments", "checked": "HFカード"},
+    "clinc150":       {"tier": "ok", "license": "CC-BY-3.0", "upstream": "clinc/clinc_oos", "checked": "HFカード"},
+    "cmb":            {"tier": "hold", "license": "Apache-2.0", "upstream": "FreedomIntelligence/CMB", "checked": "HFカード", "hold_reason": "原典の規約が未確認（HFカードの表示だけ）"},
+    "cmexam":         {"tier": "ok", "license": "Apache-2.0", "upstream": "williamliujl/CMExam", "checked": "GitHub"},
+    "commonsenseqa":  {"tier": "ok", "license": "MIT", "upstream": "tau/commonsense_qa", "checked": "HFカード"},
+    "contractnli":    {"tier": "ok", "license": "CC-BY-4.0", "upstream": "stanfordnlp.github.io/contract-nli", "checked": "公式ページ"},
+    "headqa":         {"tier": "hold", "license": "MIT", "upstream": "dvilares/head_qa", "checked": "HFカード", "hold_reason": "原典の規約が未確認（HFカードの表示だけ）"},
+    "jevforge":       {"tier": "hold", "license": "CC-BY-4.0", "upstream": "AndeyTait/JevForge-Mind2Web（Mind2Web の正解から変換。Jev の出力は含まないと明記）", "checked": "HFカード", "hold_reason": "元の Mind2Web の規約と、Jev の出力を含まないことを原典で未確認"},
+    "mathqa":         {"tier": "ok", "license": "Apache-2.0", "upstream": "allenai/math_qa", "checked": "HFカード"},
+    "medmcqa":        {"tier": "ok", "license": "Apache-2.0", "upstream": "openlifescienceai/medmcqa", "checked": "HFカード"},
+    "medqa":          {"tier": "hold", "license": "CC-BY-4.0（HFの複製版の表示。原典 jind11/MedQA は未確認）", "upstream": "MedQA", "checked": "HFカード（複製版）", "hold_reason": "HF の複製版の表示だけ。原典 jind11/MedQA は未確認"},
+    "nlu-eval-68":    {"tier": "ok", "license": "CC-BY-4.0", "upstream": "xliuhw/NLU-Evaluation-Data", "checked": "GitHub"},
+    "openbookqa":     {"tier": "ok", "license": "Apache-2.0", "upstream": "allenai/OpenBookQA", "checked": "GitHub"},
+    "qasc":           {"tier": "ok", "license": "CC-BY-4.0", "upstream": "allenai/qasc", "checked": "SOURCES.json と HFカード"},
+    "winogrande":     {"tier": "ok", "license": "Apache-2.0", "upstream": "allenai/winogrande", "checked": "GitHub"},
+
+    "typed-decisions":{"tier": "check", "license": "Apache-2.0 の見込み（LocalLLaMA/typed-decisions と中身が似る。同名で CC-BY-SA 版もあり、どれか未確定）", "upstream": "未確定", "checked": "行の中身を見ただけ"},
+
+    "arc_challenge":  {"tier": "sharealike", "license": "CC-BY-SA-4.0", "upstream": "allenai/ai2_arc", "checked": "HFカード"},
+    "boolq":          {"tier": "sharealike", "license": "CC-BY-SA-3.0", "upstream": "google/boolq", "checked": "HFカード"},
+    "vitaminc":       {"tier": "sharealike", "license": "CC-BY-SA-3.0", "upstream": "tals/vitaminc", "checked": "HFカード"},
+    "mnli":           {"tier": "sharealike", "license": "混在（CC-BY-3.0 / CC-BY-SA-3.0 / MIT / other）", "upstream": "nyu-mll/multi_nli", "checked": "HFカード"},
+    "paws":           {"tier": "sharealike", "license": "other（PAWS-Wiki は Wikipedia 由来、PAWS-QQP は Quora の規約で再配布不可）。どちらか未確認", "upstream": "google-research-datasets/paws", "checked": "GitHub"},
+
+    "chaosnli":       {"tier": "exclude", "license": "CC-BY-NC-4.0（非営利）", "upstream": "easonnie/ChaosNLI", "checked": "GitHub"},
+    "reclor":         {"tier": "exclude", "license": "非営利の研究限定（解凍パスワードで明示）", "upstream": "yuweihao/reclor", "checked": "GitHub"},
+    "logiqa":         {"tier": "exclude", "license": "表示なし", "upstream": "lgw863/LogiQA-dataset", "checked": "GitHub"},
+    "logiqa2":        {"tier": "exclude", "license": "CC-BY-NC-SA-4.0（非営利）", "upstream": "csitfun/LogiQA2.0", "checked": "GitHub"},
+    "scienceqa":      {"tier": "exclude", "license": "CC-BY-NC-SA-4.0（非営利。HFの複製版は CC-BY-SA と表示しているが原典に従う）", "upstream": "lupantech/ScienceQA", "checked": "GitHub"},
+    "conditionalqa":  {"tier": "exclude", "license": "表示なし", "upstream": "haitian-sun/ConditionalQA", "checked": "GitHub"},
+    "kev":            {"tier": "exclude", "license": "寄せ集め。Yelp・Amazon レビュー（再配布や商用に制限のある規約）を含む", "upstream": "Kev の学習データ（jaredpalmer/kev-* のカードの一覧）", "checked": "行の中身とモデルカード"},
+    "decider":        {"tier": "exclude", "license": "出どころ不明（合成らしい文。どのモデルで作ったか不明）", "upstream": "不明", "checked": "行の中身を見ただけ"}
+  }
+}

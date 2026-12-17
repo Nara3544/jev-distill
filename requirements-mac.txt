@@ -1,0 +1,9 @@
+# Apple Silicon の Mac 用（python 3.11 以上、venv の中に入れる）
+# 本命（エンコーダ型）
+torch
+transformers
+datasets
+numpy
+# 比較用（LLM方式）を試すときだけ
+# mlx
+# mlx-lm

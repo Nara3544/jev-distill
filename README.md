@@ -1,0 +1,161 @@
+# jev-distill
+
+Apple Silicon で画像と日本語の指示を読み、選択肢ごとの確率を返すモデルの実験です。現在の生徒モデルは **H2O-Lightning-4B**。言語側の LoRA 蒸留と、画像処理・量子化の軽量化を別々に検証します。Jev と Gemini Decision の出力は教師に使いません。非公式の研究プロジェクトです。
+
+## H2O の実験を再現する
+
+Python 3.12 と mlx-vlm 0.7.12 を使った Mac 向けの実験です。モデル、教材、学習済みアダプタ、外部コードは同梱していません。利用条件とコードを確認した上で、次の場所に別途用意してください。
+
+- [MLX 8bit 版](https://huggingface.co/netprojects/H2O-Lightning-4B-MLX-8bit) を `models/h2o-lightning-4b-8bit/` に配置します。公式 shim と tokenizer も必要です。
+- [MLX facade](https://github.com/internet-projects/h2o-lightning-mlx/tree/e6c9c12ecd66d5b9705a41da4d410ca423f5447b) を `vendor/h2o-lightning-mlx/` に配置します。画像テストではローカルの Python コードを読み込みます。
+- 教材の選別方針は [LICENSES.md](LICENSES.md) を参照してください。出典ごとの利用条件が異なります。
+
+プロジェクト直下で、MLX 用の仮想環境を有効にして実行します。変換には別途約4GBの空き容量が必要です。
+
+```sh
+python scripts/h2o_visual_pairs.py models/h2o-lightning-4b-8bit
+python scripts/lighten_h2o.py
+python scripts/h2o_visual_pairs.py models/h2o-mlp4-experimental
+```
+
+[合成画面の測定結果](results/) は蒸留前のものです。左右を入れ替えた12組で、画像を縮小した場合の正答数は8bit版が24/24、言語側の一部を4bit化した試作版が22/24。実際の業務画面やJevと同条件での性能は未検証です。測定はMLX直接実行で、HTTP通信は含みません。
+
+蒸留は [train_h2o_student.py](scripts/train_h2o_student.py)、評価は [eval_h2o_student.py](scripts/eval_h2o_student.py) で開発中です。以下は以前の比較実験の記録です。以下のPyTorch環境はmmBERT用です。
+
+## 過去の実験と比較資料
+
+
+調べた日: 2026-12-17。数字は各論文・モデルカードの自己申告で、ここでは再現していない。
+
+## 前の案から直したこと
+前の案は、公開されている「Jev風」モデル（SII-Decision、Kev、Clef など）と同じく、
+**LLM（Qwen）に選択肢1トークンの確率を読ませる方式**を生徒にしていた。
+Jev 本体は TypeSafe の説明で「LLMではない」「文章は1語も書かない」モデルで、作りは非公開。
+そこで生徒を、文章を生成しない**エンコーダ型**（Laya と同じ作り）に変えた。LLM方式は比較用に残してある。
+
+**Clef-Flash 9B を Mac で試す手順は [CLEF_ON_MAC.md](CLEF_ON_MAC.md)（`scripts/clef_bench.py`）。**
+
+## 2026-12-17 追記：条件を「出力がテキストでなく定型」に直した比較
+本人の条件は「元が言語モデルでもよい。出力がテキストでなく定型（確率）で返り、速さが担保されること」。
+これで見ると Clef-Flash 9B と LLM＋1回読み出しの4Bも候補に戻る。
+
+| 候補 | M5 24GBで常駐 | 速さ（Mac） | 精度 | ライセンス |
+|---|---|---|---|---|
+| Clef-Flash 9B（MLX 4bit、同梱の clef_mlx.py か Ollama 0.35.1以上） | 可（DL 6.2GB、ピーク7〜8.6GB） | 1k字句で約0.3秒（M5 Pro/Max の実測、Airは遅め） | Decision Index 41種中約24でJev超え、知識系は負け | Apache-2.0 |
+| 4B読み出し（SII-Decision-4B を Clef-Flash などから蒸留） | 可（約2.5〜3GB、推定） | 0.15〜0.3秒（推定） | JEVal 71.9%（蒸留前、Jev 78.4%） | Apache-2.0 |
+| mmBERT＋判断ヘッド（下の結論） | 可（約1GB） | 10〜40ms（推定） | 知識系は弱い | MIT |
+| Nemotron 3.5 Decision 8B | 難しい（BF16 約17GB、公式は Linux＋NVIDIA GPU のみ、小さい版なし） | Mac の値なし | Decision Index 66（Jev と同点） | OpenMDW 1.1 |
+
+注意: Clef の GGUF（llama.cpp・LM Studio）は判断用のヘッドが入っておらず、確率を出せない。
+
+マルチモーダル: Clef-Flash 9B は画像と動画も入力にとれる（MLX の clef_mlx.py。HTTPサーバー経由は画像のみ）。
+画像入力時の速さは未計測。音声を受けられる公開の判断モデルは見当たらない。
+小さい画像対応（Valen 0.8〜4B、Intern-Decision、Standard One 3B）は Mac で確率を出す方法が確認できていない。
+
+## 結論（エンコーダ案。上の追記の前に書いたもの）
+
+- **生徒（本命）**: mmBERT-base（約3.1億パラメータ、MIT、8,192トークン、多言語）+ 判断ヘッド。
+  軽量版は mmBERT-small（約1.4億）。fp16 で約0.6GB / 約0.3GB。
+- **作り**: 問いと選択肢と状況を1本にまとめてエンコーダに通し、各選択肢の前の目印の位置から点数を出して
+  選択肢の中で確率にする。全選択肢を1回で同時に採点し、生成はしない（Laya: ModernBERT/mmBERT + 判断ヘッド、
+  Apache-2.0、Jev 比で一部の分類タスクで上回り、1問 p50 約33ms と自己申告）。
+- **教師**: 当面は SII-Decision の学習データに入っている教師の確率分布 `train_target`（約3.9万問）をそのまま使う。
+  この教師は LLM ベースの判断モデル（Qwen3.8-27B）。蒸留で写すのは「確率の出し方」だけで、教師の作りは生徒に移らない。
+  Jev 本体を教師にすると同じ種類になるが、有料APIで、出力を学習に使ってよいかは規約で確かめられていない。
+- **見込み（推定、根拠は弱い）**: エンコーダは知識をあまり持たないので、知識や推論の問が多い JEVal 全体では
+  Jev（78%）にかなり届かない（素の Laya は 26%、学習後の数字は公開されていない）。
+  一方、仕分け・振り分け・要否判定のような分類型の問では Jev 並みかそれ以上が狙える。
+  速さは 1回 10〜40ms、常駐メモリ 1GB 前後。**自分の用途の問を足すかどうかで結果が大きく変わる。**
+
+## 候補の比較
+
+| 種類 | モデル | 大きさ | 生成するか | ライセンス | Macで学習 |
+|---|---|---|---|---|---|
+| 本家 | Jev | 非公開 | しない | 有料API | 不可 |
+| **エンコーダ（本命）** | mmBERT-base + 判断ヘッド | 3.1億 | しない | MIT | 数時間 |
+| エンコーダ | Laya（多言語版は mmBERT-base） | 3.2億 | しない | Apache-2.0 | 数時間 |
+| エンコーダ | mmBERT-small + 判断ヘッド | 1.4億 | しない | MIT | 1〜2時間 |
+| LLM由来（双方向） | NVIDIA Nemotron 3.5 Decision 8B | 85億 | しない | OpenMDW 1.1（蒸留可否は未確認） | 難しい（公式は NVIDIA GPU） |
+| LLM＋読み出し | Clef-Flash 9B / Clef 27B（Cloudflare） | 90億 / 270億 | 読み出し時はしない | Apache-2.0 | 9B は重い |
+| LLM＋読み出し | SII-Decision-27B / 4B | 270億 / 40億 | 読み出し時はしない | Apache-2.0 | 4B は一晩 |
+
+Nemotron 3.5 Decision は Artificial Analysis の Decision Index で 66 と Jev 1.14 と同点（2026-12-16 時点）。
+ただし Ministral 3（言語モデル）を元にしており、Mac で動かすには有志の GGUF（約9GB）が要る。
+
+## 手順（Mac で本人が実行する。ここではまだ何も入れていない）
+
+### 0. 準備（2026-12-17 済み：`.venv` に入れた。約0.9GB）
+```bash
+cd jev-distill
+# 済み: uv venv .venv --python 3.12 && uv pip install --python .venv/bin/python -r requirements-mac.txt
+# 入れた版は requirements-mac.lock.txt（torch 2.15.0 / transformers 5.27.1 / datasets 5.2.0 / numpy 2.5.5）
+# 作り直すとき: uv pip install --python .venv/bin/python -r requirements-mac.lock.txt
+source .venv/bin/activate
+HF_HUB_OFFLINE=1 python -m unittest discover -s tests   # 25件。教材もモデルも取りに行かない
+```
+`tests/test_pipeline.py` は、乱数初期化の小さな ModernBERT と手作りのトークナイザで
+`train_encoder.py`（MPS）→ `evaluate.py --fit-temperature` まで通す。`.venv-clef` と `.venv-h2o` は別のまま。
+
+### 1. データ（要了承：ダウンロード 約0.1〜0.5GB）
+```bash
+python scripts/prepare_data.py --inspect
+python scripts/prepare_data.py            # data/train.jsonl, val.jsonl, jeval.jsonl
+```
+
+### 2. エンコーダを学習（要了承：ダウンロード 約1.2GB、学習は数時間の見込み）
+```bash
+python scripts/train_encoder.py --max-steps 20     # 動くか確認
+python scripts/train_encoder.py                    # 本番（mmBERT-base、2周）
+python scripts/train_encoder.py --backbone jhu-clsp/mmBERT-small --out runs/enc-small
+```
+メモリが足りなければ config.json の `encoder.max_len` を 1024、`batch_size` を 4 に下げる。
+
+### 3. 評価と温度合わせ
+```bash
+python scripts/evaluate.py --backend encoder --model runs/enc-base --name enc-base --fit-temperature
+```
+`results/enc-base.json` に正解率・ECE・Brier・1問あたりの遅延・メモリが出る。
+比べる相手: Jev（JEVal 78.4% / ECE 0.053）。
+
+### 4. 常駐させる（要了承：Mac の設定）
+```bash
+python scripts/serve.py --model runs/enc-base      # http://127.0.0.1:8099
+curl -s localhost:8099/v1/systemone -H 'Content-Type: application/json' -d '{
+  "state": "受信メール: 明日10時の打ち合わせを30分後ろにずらせますか？",
+  "questions": [
+    {"id":"reply","type":"noul","question":"返信が必要か"},
+    {"id":"kind","type":"choice","question":"種類","options":["予定調整","請求","雑談"]},
+    {"id":"urgency","type":"score","question":"急ぎ度","min":0,"max":5}]}'
+```
+ログイン時に自動起動させたいときは `scripts/com.local.jevdistill.plist` の `___` を書き換え、
+ProgramArguments の `--model` を `runs/enc-base` にして `~/Library/LaunchAgents/` に置く。
+
+## 自分の用途で精度を上げる（任意、効果が一番大きい）
+1. 実際に判断させたい場面の問を 300〜2,000 問、共通形式の JSONL で作る。
+2. 教師で確率を付ける（`scripts/teacher_label.py`、MLX で LLM 方式の教師を動かす）。
+3. `data/train.jsonl` に混ぜて学習し直す。日本語の判断はここで足す（JEVal は英語と中国語のみ）。
+
+## 比較用（LLM方式）
+`scripts/train_student.py`（MLX、LoRA）と `scripts/export_student.sh` は、LLM に1トークンの確率を読ませる方式。
+SII-Decision-4B から学習して同じ JEVal で並べれば、エンコーダ型との差が測れる（約9GB、一晩）。
+
+## ファイル
+- `jevdistill/encoder_inputs.py` エンコーダ型の入力（目印つき、torch 不要）
+- `jevdistill/encoder_model.py` エンコーダ＋判断ヘッド、学習・推論の部品
+- `jevdistill/schema.py` 共通形式と変換、評価データとの重複チェック
+- `jevdistill/metrics.py` 正解率・ECE・Brier・温度合わせ
+- `jevdistill/api.py` Jev 風 API の入出力（Jev 本家の項目名と完全一致かは未確認）
+- `jevdistill/prompt.py`, `jevdistill/readout.py` LLM方式（比較用）
+- `scripts/` 各手順、`tests/test_core.py` テスト
+
+## まだ確かめていないこと
+- PyTorch の部分は小さな乱数モデルで MPS 上の学習・評価まで確かめた（2026-12-17）。mmBERT 本体ではまだ。最初に `--max-steps 20` で試すこと。
+- MLX の部分（LLM方式）はこの `.venv` に入れていない。
+- mmBERT が日本語をどれくらい扱えるか（1,800言語超と書かれているが日本語の数字は見ていない）。
+  日本語が弱ければ日本語専用のエンコーダ（ModernBERT-ja など）に替える。
+- 精度・速さ・学習時間はすべて推定。
+
+## ライセンス
+mmBERT は MIT、Laya は Apache-2.0。SII の学習データと JEVal は元データごとのライセンスが混在している。
+元データごとに調べた結果は [LICENSES.md](LICENSES.md) と `licenses.json`。
+`prepare_data.py` は既定で Apache-2.0 で配れる見込みの元データだけを使う（原典未確認の hold 10種を除いたので、約2.6万問より減る。実数は `data/train_sources.json`）。JEVal は評価専用。
