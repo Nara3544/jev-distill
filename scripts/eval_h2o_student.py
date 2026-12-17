@@ -16,6 +16,7 @@ import json
 import os
 import random
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -72,7 +73,6 @@ def main():
         st.load_adapters(a.adapter)
     res = {"name": a.name, "model": os.path.relpath(a.model, ROOT), "adapter": a.adapter, "load_seconds": st.load_seconds,
            "readout": "one-way, label rows fp32, serve_config temperatures", "limit": a.limit}
-    blank = os.path.join(ROOT, "runs", "h2o-eval-cache")
     all_recs = []
     for s in a.sets.split(","):
         s = s.strip()
@@ -86,7 +86,13 @@ def main():
         else:
             rows = read_jsonl(os.path.join(ROOT, "data", f"{s}.jsonl"), a.limit or None)
         print(f"[{s}] {len(rows)} 問", flush=True)
-        recs = h2o_eval.run(st, rows, max_tokens=a.max_tokens, blank_dir=None if a.no_blind else blank, log_every=100)
+        if a.no_blind:
+            recs = h2o_eval.run(st, rows, max_tokens=a.max_tokens, log_every=100)
+        else:
+            # Each evaluation set starts with controls constructed in this
+            # process, never a stale same-size file from an earlier run.
+            with tempfile.TemporaryDirectory(prefix="jev-distill-blind-") as blank:
+                recs = h2o_eval.run(st, rows, max_tokens=a.max_tokens, blank_dir=blank, log_every=100)
         res[s] = h2o_eval.summarize_images(recs) if s == "screens" else h2o_eval.summarize(recs)
         all_recs += recs
         print(json.dumps({k: v for k, v in res[s].items() if k not in ("by_source",)}, ensure_ascii=False)[:600], flush=True)
