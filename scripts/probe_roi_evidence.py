@@ -79,6 +79,31 @@ def probe(frames, crop, output):
     diff=np.abs(a-b)
     return int(diff.max()),int((diff>=8).sum()),int(np.square(diff.astype(np.int32)).sum())
 
+@lru_cache(maxsize=128)
+def max_single_view(dim, budget):
+    """Highest actual token count attainable with the stock resize.
+
+    Only max_pixels changes. Keep the same input aspect ratio, the same
+    size rounding and the original processor's one-image shape contract.
+    Enumerate all transitions through the budget without tying cap to
+    budget*1024: even larger caps can round down to a legal token count.
+    """
+    w, h = dim
+    max_cap = CAPS["baseline"]
+    nominal = round(w/32) * round(h/32) * 1024
+    cuts = {1, max_cap, max(1, min(max_cap, nominal))}
+    for d in dim:
+        for k in range(1, math.ceil(d/32)+1):
+            threshold = (32*k)**2 * w*h // d**2
+            cuts.update(max(1, min(max_cap, threshold+j)) for j in (-1,0,1,2))
+    legal = {shape for cap in cuts if tok(shape := dims(w,h,cap)) <= budget}
+    if not legal:
+        raise ValueError("no possible single view in candidate budget")
+    return max(legal, key=lambda shape: (
+        tok(shape), min(shape[0]/w, shape[1]/h), shape,
+    ))
+
+
 def route(dim,crop,size,policy):
     base=dims(*dim,CAPS["baseline"])
     low=dims(*dim,CAPS["low"])
@@ -105,6 +130,8 @@ def counts(rows,tag):
     return {"n":n,"baseline_blind":flag(lambda x:x["baseline"][0]<8),
             "static_blind_given_visible":flag(lambda x:x["baseline"][0]>=8>x["static"][0]),
             "matched_blind_given_visible":flag(lambda x:x["baseline"][0]>=8>x["matched"][0]),
+            "old_matched_blind_given_visible":flag(lambda x:x["baseline"][0]>=8>x["old_matched"][0]),
+            "stronger_single_shape":flag(lambda x:x["shape"] is not None and tok(x["shape"])>tok(x["old_shape"])),
             "guard_blind_given_visible":flag(lambda x:x["baseline"][0]>=8>x["guard"][0]),
             "kept_tiny_under8pct_static":flag(lambda x:x["baseline"][2]>100 and x["static"][2] <= .08*x["baseline"][2]),
             "kept_tiny_under8pct_guard":flag(lambda x:x["baseline"][2]>100 and x["guard"][2] <= .08*x["baseline"][2]),
@@ -133,15 +160,21 @@ def main():
             overview=dims(*dim,cap)
             o=a if overview==sh else probe(ims,None,overview)
             g=tuple(max(m,n) for m,n in zip(o,g))
-            # Strong single-image control also gets the full candidate token budget.
-            # Scan near this discrete budget to minimize unused capacity.
-            single=max({dims(*dim,i*1024) for i in range(max(1,ng-64),ng+1)},key=lambda shape:(tok(shape), min(shape[0]/dim[0],shape[1]/dim[1]),shape))
-            assert tok(single)<=ng
+            old_single = max(
+                {dims(*dim,i*1024) for i in range(max(1,ng-64),ng+1)},
+                key=lambda shape:(tok(shape), min(shape[0]/dim[0],shape[1]/dim[1]),shape),
+            )
+            single=max_single_view(dim,ng)
+            assert tok(old_single)<=tok(single)<=ng
             matched=probe(ims,None,single)
+            old_matched=matched if old_single==single else probe(ims,None,old_single)
         else:
             matched=g
+            old_matched=g
+            old_single=single=None
         rows.append({"group":spread,"dim":dim,"font_size":size,"font":ft,"theme":theme[0],
-                     "label":typ[0],"route":kind,"baseline":sig,"static":a,"guard":g,"matched":matched,
+                     "label":typ[0],"route":kind,"baseline":sig,"static":a,"guard":g,"matched":matched,"old_matched":old_matched,
+                     "old_shape":old_single,"shape":single,
                      "base_tok":tok(base),"static_tok":nt,"guard_tok":ng,"crop":crop})
     print(json.dumps({x or "all":counts(rows,x) for x in (None,"clustered","spread")}))
     src=lambda x:(x["dim"],x["font_size"],x["font"],x["theme"],x["label"])
