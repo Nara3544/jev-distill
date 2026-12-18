@@ -91,6 +91,7 @@ class OnDemandConfig:
     cache_labels: bool = True
     single_shot_no_cache: bool = True
     idle_unload_s: float | None = DEFAULT_IDLE_UNLOAD_S
+    adaptive_resolution: bool = True
 
     def __post_init__(self) -> None:
         self.prefer = tuple(self.prefer or ())
@@ -956,41 +957,66 @@ class OnDemandEngine:
                 self._last_step_meta = {}
                 self._current_reuse_prefix = bool(reuse_prefix)
 
-                if self._router is not None:
-                    # prepare の結果を options/perm 取得にも使えるよう、直近 prep を取得する代わりに prepare 順を制御
-                    # ExpertRouter.predict は prepare -> _switch -> predict を順に行う
-                    captured: dict[str, Any] = {}
-                    orig_prepare = self._backend.prepare
+                def run_once():
+                    if self._router is not None:
+                        # prepare の結果を options/perm 取得にも使えるよう、直近 prep を取得する代わりに prepare 順を制御
+                        # ExpertRouter.predict は prepare -> _switch -> predict を順に行う
+                        captured: dict[str, Any] = {}
+                        orig_prepare = self._backend.prepare
 
-                    def capturing_prepare(r: dict) -> dict:
-                        p = orig_prepare(r)
-                        captured["prep"] = p
-                        return p
+                        def capturing_prepare(r: dict) -> dict:
+                            p = orig_prepare(r)
+                            captured["prep"] = p
+                            return p
 
-                    self._backend.prepare = capturing_prepare
-                    try:
-                        p_shim, decision = self._router.predict(clean_row, task=task, use_vision_cache=v_on)
-                    finally:
-                        self._backend.prepare = orig_prepare
-                    prep = captured["prep"]
-                    meta = dict(self._last_step_meta)
+                        self._backend.prepare = capturing_prepare
+                        try:
+                            p_shim, decision = self._router.predict(clean_row, task=task, use_vision_cache=v_on)
+                        finally:
+                            self._backend.prepare = orig_prepare
+                        prep = captured["prep"]
+                        meta = dict(self._last_step_meta)
+                    else:
+                        decision = self.decide(clean_row, task=task)
+                        prep = student.prepare(clean_row)
+                        if isinstance(prep, dict) and "_prefix_split_hint" not in prep:
+                            hint = _compute_prefix_split_hint(student, clean_row, prep)
+                            if hint is not None:
+                                prep["_prefix_split_hint"] = hint
+                        p_shim, meta = self._forward_and_readout(
+                            student,
+                            prep,
+                            adapter_key=self._student_adapter_key(student),
+                            use_vision_cache=v_on,
+                            reuse_prefix=bool(reuse_prefix),
+                        )
+
+                    perm = prep.get("perm") if isinstance(prep, dict) else None
+                    p_row = unpermute(p_shim, perm) if perm is not None else [float(x) for x in p_shim]
+                    return prep, decision, meta, p_row
+
+                if self.config.adaptive_resolution and clean_row.get("images") and hasattr(student, "max_pixels"):
+                    from .vision_cascade import VisionCascade, input_view, resolution_context, should_escalate_probs
+                    policy = VisionCascade.opt_in(student)
+                    high = student.max_pixels
+                    stage, reason, _, limit = policy._plan_input(input_view(clean_row), high)
+                    if task == "operation":
+                        stage, reason, limit = "high_direct", "explicit_operation", high
+                    with resolution_context(student, limit):
+                        prep, decision, meta, p_row = run_once()
+                    if stage == "low_first":
+                        retry, reason, _ = should_escalate_probs(p_row, policy.config)
+                        if retry:
+                            first_tokens = prep.get("n_tokens", 0)
+                            del prep
+                            prep, decision, meta, p_row = run_once()
+                            meta["probe_tokens"] = first_tokens
+                            stage = "escalated_high"
+                        else:
+                            stage = "low_accepted"
+                    meta.update(resolution_stage=stage, resolution_reason=reason)
                 else:
-                    decision = self.decide(clean_row, task=task)
-                    prep = student.prepare(clean_row)
-                    if isinstance(prep, dict) and "_prefix_split_hint" not in prep:
-                        hint = _compute_prefix_split_hint(student, clean_row, prep)
-                        if hint is not None:
-                            prep["_prefix_split_hint"] = hint
-                    p_shim, meta = self._forward_and_readout(
-                        student,
-                        prep,
-                        adapter_key=self._student_adapter_key(student),
-                        use_vision_cache=v_on,
-                        reuse_prefix=bool(reuse_prefix),
-                    )
-
-                perm = prep.get("perm") if isinstance(prep, dict) else None
-                p_row = unpermute(p_shim, perm) if perm is not None else [float(x) for x in p_shim]
+                    prep, decision, meta, p_row = run_once()
                 options = self._options_of(clean_row, prep if isinstance(prep, dict) else {})
                 n_tokens = int(prep.get("n_tokens", len(prep.get("ids", ())))) if isinstance(prep, dict) else 0
                 self._stats["requests"] += 1

@@ -333,6 +333,27 @@ class TestLifecycleAndConcurrency(unittest.TestCase):
         self.img = _make_png(Path(self.tmp) / "ui.png")
         self.base, self.reg = _make_base_and_registry(self.tmp)
 
+    def test_default_operation_resolution_and_fallback(self):
+        from unittest.mock import patch
+        st = _FakeStudent()
+        st.max_pixels = 1638400
+        limits = []
+        def prediction(prep, use_vision_cache=False):
+            limits.append(st.max_pixels)
+            return [0.6, 0.4]
+        st.predict = prediction
+        row = dict(type="choice", state="画面", question="送信できますか", options=["はい","いいえ"], images=[str(self.img)])
+        with od.OnDemandEngine(od.OnDemandConfig(idle_unload_s=None), student_factory=lambda: st,
+                               mlx_set_cache_limit_fn=lambda _: None, mlx_clear_cache_fn=lambda: None) as eng:
+            with patch("jevdistill.vision_cascade.image_fits_low_res", return_value=False):
+                self.assertEqual(eng.predict(row)["cache"]["resolution_stage"], "high_direct")
+                row["question"] = "背景は白いですか"
+                self.assertEqual(eng.predict(row)["cache"]["resolution_stage"], "escalated_high")
+                self.assertEqual(st.max_pixels, 1638400)
+                eng.config.adaptive_resolution = False
+                self.assertNotIn("resolution_stage", eng.predict(row)["cache"])
+        self.assertEqual(limits, [1638400, 393216, 1638400, 1638400])
+
     def test_lazy_load_mlx_limit_cache_flags_and_factory_injection(self):
         created = []
         limits = []

@@ -92,6 +92,7 @@ def _build_config(args: argparse.Namespace) -> od.OnDemandConfig:
         prefill_chunk=args.prefill_chunk,
         cache_labels=not args.no_cache_labels,
         single_shot_no_cache=True,
+        adaptive_resolution=not args.fixed_resolution,
         idle_unload_s=None if args.idle_unload_s == 0 else args.idle_unload_s,
     )
 
@@ -129,6 +130,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_pred.add_argument("--single-shot", action="store_true", help="接頭辞保存を無効化し、単発 cache=None 経路を使う")
     p_pred.add_argument("--no-prefix-cache", action="store_true", help="LM 接頭辞キャッシュを無効化する")
     p_pred.add_argument("--no-vision-cache", action="store_true", help="画像特徴キャッシュを無効化する")
+    p_pred.add_argument("--fixed-resolution", action="store_true", help="全画像で通常の高解像度を維持")
     p_pred.add_argument("--no-cache-labels", action="store_true", help="label_rows キャッシュを無効化する")
     p_pred.add_argument("--max-resident-mb", type=int, default=512, help="ExpertRouter の常駐 LoRA 上限 MiB")
     p_pred.add_argument("--max-resident", type=int, default=3, help="ExpertRouter の常駐 LoRA 件数上限")

@@ -102,6 +102,17 @@ class VisionCascadeCoreTest(unittest.TestCase):
         self.assertEqual(p2, [0.60, 0.40])
         self.assertEqual(dec2.stage, "disabled_high")
 
+    def test_operation_cues_force_high_even_if_low_would_be_confident(self):
+        for ask in ("送信できますか", "削除してよいか", "承認するか", "申請するボタンを押せる状態か", "Can I click here?"):
+            with self.subTest(ask=ask):
+                st = _FakeStudent(low_p=[0.99, 0.01], high_p=[0.1, 0.9])
+                _, dec = VisionCascade.opt_in(st).predict_row({
+                    "id": "op", "images": ["missing.png"], "type": "noul",
+                    "q": {"type": "noul", "instructions": ask}})
+                self.assertEqual(dec.stage, "high_direct")
+                self.assertIn("operation", dec.cues)
+                self.assertEqual([r["max_pixels"] for r in st.prepare_calls], [1638400])
+
     def test_confident_low_res_stops_in_one_pass_and_respects_noul_perm(self):
         st = _FakeStudent(low_p=[0.93, 0.07], high_p=[0.60, 0.40])
         cas = VisionCascade.opt_in(st, min_confidence=0.88)
@@ -495,7 +506,8 @@ class VisionCascadeCLITest(unittest.TestCase):
             self.assertTrue(data["default_preserves_high_res"])
             self.assertIn("hybrid@0.88", data["comparisons"])
             self.assertIn("conf_only@0.88", data["comparisons"])
-            self.assertEqual(data["comparisons"]["hybrid@0.88"]["gate"]["status"], "pass")
+            # 操作を高解像度に固定した模擬セットでは、実行時間の短縮は保証しない。
+            self.assertIn(data["comparisons"]["hybrid@0.88"]["gate"]["status"], ("pass", "pass_no_speedup"))
             # conf_only は模擬ベンチの細字数値・進捗で過信誤答するため reject になること
             self.assertEqual(data["comparisons"]["conf_only@0.88"]["gate"]["status"], "reject")
 

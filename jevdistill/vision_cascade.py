@@ -312,12 +312,22 @@ def input_view(row: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+_ACTION = re.compile(
+    r"送信|送る|削除|消去|承認|認可|許可|拒否|申請|決済|支払|振込|購入|注文確定|公開|共有|実行|"
+    r"ボタン|クリック|タップ|押[すせしさ]|取り消|取消|チェックボックス|同意|操作|"
+    r"\b(?:send|submit|delete|remove|approve|authorize|allow|deny|confirm|pay|purchase|"
+    r"publish|share|execute|button|click|tap|press|cancel|checkbox|consent)\b", re.I,
+)
+
+
 def detect_high_res_cues(view: Mapping[str, Any]) -> tuple[str, ...]:
     """サニタイズ済み入力ビューだけから、高解像度直行すべき手掛かりを検出する。"""
     cues: list[str] = []
     ask = str(view.get("ask", ""))
     all_text = f"{view.get('state', '')}\n{ask}\n{view.get('options_text', '')}"
 
+    if _ACTION.search(all_text):
+        cues.append("operation")
     if view.get("has_box") or any(p.search(all_text) for p in _BOX_PATTERNS):
         cues.append("box_or_coords")
     if any(p.search(ask) for p in _PROGRESS_PATTERNS):
