@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 常駐用の launchd 設定のひな形。入れるかどうかは本人が決める（README の「常駐させる」）。
+     ___ の部分を自分の環境に書き換えてから ~/Library/LaunchAgents/ に置く。 -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.local.jevdistill</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>___/jev-distill/.venv/bin/python</string>
+    <string>___/jev-distill/scripts/serve.py</string>
+    <string>--model</string>
+    <string>___/jev-distill/runs/enc-base</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>StandardOutPath</key><string>/tmp/jevdistill.log</string>
+  <key>StandardErrorPath</key><string>/tmp/jevdistill.log</string>
+</dict>
+</plist>

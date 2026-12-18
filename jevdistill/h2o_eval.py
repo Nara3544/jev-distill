@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import os
 import re
@@ -32,20 +34,29 @@ def pct(xs, q):
     return xs[lo] + (xs[hi] - xs[lo]) * (k - lo)
 
 
+def correct(p, g):
+    """正誤の唯一の規則。予測の最大が1つだけで、その位置が正解の最大（同率ならそのどれか）なら正解。
+
+    予測が同率（例: [0.5, 0.5]）のときは誤答にする。先頭の選択肢に寄せて正解扱いにしない。
+    """
+    top = max(p)
+    hits = [i for i, x in enumerate(p) if x == top]
+    return len(hits) == 1 and g[hits[0]] == max(g)
+
+
 def _metrics(ps, gs):
-    """ps, gs: 確率と正解（同じ並び）。"""
+    """ps, gs: 確率と正解（同じ並び）。正誤は correct()、NLL は -Σ g/Σg · log p（学習の CE と同じ）。"""
     n = len(ps)
     if not n:
         return {"n": 0}
-    acc = sum(1 for p, g in zip(ps, gs) if max(range(len(p)), key=p.__getitem__) == max(range(len(g)), key=g.__getitem__)) / n
+    acc = sum(1 for p, g in zip(ps, gs) if correct(p, g)) / n
     brier = sum(sum((a - b) ** 2 for a, b in zip(p, g)) for p, g in zip(ps, gs)) / n
-    nll = -sum(math.log(max(sum(a * b for a, b in zip(p, g)), 1e-12)) for p, g in zip(ps, gs)) / n
-    # ECE（最大確率の 15 区分）
+    nll = -sum(sum(b / sum(g) * math.log(max(a, 1e-12)) for a, b in zip(p, g)) for p, g in zip(ps, gs)) / n
+    # ECE（最大確率の 15 区分）。結果は correct() と同じ規則
     bins = defaultdict(list)
     for p, g in zip(ps, gs):
-        k = max(range(len(p)), key=p.__getitem__)
-        conf = p[k]
-        bins[min(int(conf * 15), 14)].append((conf, 1.0 if g[k] == max(g) else 0.0))
+        conf = max(p)
+        bins[min(int(conf * 15), 14)].append((conf, 1.0 if correct(p, g) else 0.0))
     ece = sum(len(v) / n * abs(sum(c for c, _ in v) / len(v) - sum(o for _, o in v) / len(v)) for v in bins.values())
     return {"n": n, "acc": acc, "brier": brier, "nll": nll, "ece": ece}
 
@@ -67,19 +78,28 @@ def bucket(row, n_tokens):
     return "text_long"
 
 
-def run(student, rows, max_tokens=None, blank_dir=None, log_every=0):
-    """各行を予測する。返す: 行ごとの dict（p は行の並び、gold/target も行の並び）。"""
+def input_fingerprint(prep):
+    """モデルに実際に渡した入力の記録: shim の候補名（shim の順）、ラベルのトークン、トークン列の指紋。"""
+    return {"names": list(prep["names"]) if prep.get("names") is not None else None,
+            "labels": [int(x) for x in prep["label_key"]] if prep.get("label_key") is not None else None,
+            "prompt": hashlib.sha256(json.dumps([int(x) for x in prep["ids"]]).encode()).hexdigest()}
+
+
+def run(student, rows, max_tokens=None, blank_dir=None, log_every=0, repeat_cache=False):
+    """各行を予測する。返す: 行ごとの dict（p は行の並び、gold/target も行の並び）。
+
+    names / labels / prompt（input_fingerprint）も残す。比較ゲートが、基準と候補で同じ入力だったかを確かめる。"""
     out = []
     for i, row in enumerate(rows):
         t0 = time.perf_counter()
         prep = student.prepare(row)
         if max_tokens and prep["n_tokens"] > max_tokens:
-            out.append({"row": row, "skipped": "too_long", "n_tokens": prep["n_tokens"]})
+            out.append({"row": row, "skipped": "too_long", "n_tokens": prep["n_tokens"], **input_fingerprint(prep)})
             continue
-        p = student.predict(prep)
+        p = student.predict(prep, use_vision_cache=True) if repeat_cache else student.predict(prep)
         dt = (time.perf_counter() - t0) * 1000
         rec = {"row": row, "p": unpermute(p, prep["perm"]), "ms": dt, "n_tokens": prep["n_tokens"],
-               "bucket": bucket(row, prep["n_tokens"])}
+               "bucket": bucket(row, prep["n_tokens"]), **input_fingerprint(prep)}
         if row.get("images") and blank_dir:
             rb = dict(row, images=[blank_like(x, blank_dir) for x in row["images"]])
             pb = student.predict(student.prepare(rb))
@@ -112,7 +132,7 @@ def summarize(recs):
     tgt = [(r["p"], r["row"]["target"]) for r in done if r["row"].get("target") is not None]
     if tgt:
         res["teacher_kl"] = sum(_kl(t, p) for p, t in tgt) / len(tgt)
-        res["teacher_agree"] = sum(1 for p, t in tgt if max(range(len(p)), key=p.__getitem__) == max(range(len(t)), key=t.__getitem__)) / len(tgt)
+        res["teacher_agree"] = sum(1 for p, t in tgt if correct(p, t)) / len(tgt)
     by = defaultdict(list)
     for r in done:
         if r["row"].get("gold") is not None:
@@ -127,78 +147,38 @@ def summarize(recs):
     return res
 
 
+def image_block(rs):
+    """画像の行（rec: p, row.gold, row.pair_id, p_blind は任意）の指標。比較ゲートも同じ関数で計算し直す。"""
+    out = _metrics([r["p"] for r in rs], [r["row"]["gold"] for r in rs])
+    pairs = defaultdict(list)
+    for r in rs:
+        pairs[r["row"]["pair_id"]].append(correct(r["p"], r["row"]["gold"]))
+    full = [v for v in pairs.values() if len(v) == 2]
+    out["pairs"] = len(full)
+    out["pair_acc"] = sum(all(v) for v in full) / len(full) if full else None
+    bl = [r for r in rs if r.get("p_blind") is not None]
+    if bl:
+        out["blind_acc"] = sum(correct(r["p_blind"], r["row"]["gold"]) for r in bl) / len(bl)
+        out["image_gain"] = out["acc"] - out["blind_acc"]
+    return out
+
+
+IMAGE_BLOCKS = {
+    "image": lambda row: True,
+    "image_seen_templates": lambda row: not row.get("heldout_template"),
+    "image_heldout_templates": lambda row: bool(row.get("heldout_template")),
+    "image_heldout_font": lambda row: row.get("font", "train_fonts") != "train_fonts",
+}
+
+
 def summarize_images(recs):
     """画像の対照ペアの指標。"""
     done = [r for r in recs if "p" in r and r["row"].get("images")]
     res = summarize(done)
-
-    def correct(p, g):
-        return max(range(len(p)), key=p.__getitem__) == max(range(len(g)), key=g.__getitem__)
-
-    def block(rs):
-        out = _metrics([r["p"] for r in rs], [r["row"]["gold"] for r in rs])
-        pairs = defaultdict(list)
-        for r in rs:
-            pairs[r["row"]["pair_id"]].append(correct(r["p"], r["row"]["gold"]))
-        full = [v for v in pairs.values() if len(v) == 2]
-        out["pairs"] = len(full)
-        out["pair_acc"] = sum(all(v) for v in full) / len(full) if full else None
-        bl = [r for r in rs if "p_blind" in r]
-        if bl:
-            out["blind_acc"] = sum(correct(r["p_blind"], r["row"]["gold"]) for r in bl) / len(bl)
-            out["image_gain"] = out["acc"] - out["blind_acc"]
-        return out
-
-    res["image"] = block(done)
-    res["image_seen_templates"] = block([r for r in done if not r["row"].get("heldout_template")])
-    res["image_heldout_templates"] = block([r for r in done if r["row"].get("heldout_template")])
-    res["image_heldout_font"] = block([r for r in done if r["row"].get("font", "train_fonts") != "train_fonts"])
+    for name, keep in IMAGE_BLOCKS.items():
+        res[name] = image_block([r for r in done if keep(r["row"])])
     return res
 
 
 # ---------------------------------------------------------------- 採用の判定
-GATE = {
-    # 画像: 1つでも元の H2O より悪ければ採用しない（許す幅）
-    "image_acc_drop": 0.01, "image_pair_acc_drop": 0.0, "image_ece_rise": 0.01, "image_nll_rise": 0.02,
-    "heldout_acc_drop": 0.02,
-    # 速さとメモリ
-    "latency_p95_ratio": 1.05, "memory_gb_rise": 0.3,
-    # 文字: 一般の判断が落ちていないこと
-    "text_acc_drop": 0.005, "text_ece_rise": 0.01,
-}
-
-
-def gate(base: dict, cand: dict, g=GATE):
-    """元の H2O（base）と候補（cand）の評価結果を比べ、採用してよいか。理由を全部返す。"""
-    bad, good = [], []
-
-    def cmp(name, b, c, worse_if, tol):
-        if b is None or c is None:
-            return
-        d = c - b
-        if (worse_if == "lower" and d < -tol) or (worse_if == "higher" and d > tol):
-            bad.append(f"{name}: {b:.4f} → {c:.4f}")
-        elif (worse_if == "lower" and d > 0) or (worse_if == "higher" and d < 0):
-            good.append(f"{name}: {b:.4f} → {c:.4f}")
-
-    bi, ci = base.get("screens", {}), cand.get("screens", {})
-    for key, tag in (("image", ""), ("image_heldout_templates", "未見ひな形 "), ("image_heldout_font", "未見書体 ")):
-        b, c = bi.get(key, {}), ci.get(key, {})
-        cmp(tag + "画像 正答率", b.get("acc"), c.get("acc"), "lower", g["heldout_acc_drop"] if tag else g["image_acc_drop"])
-        cmp(tag + "画像 ペア正答率", b.get("pair_acc"), c.get("pair_acc"), "lower", g["image_pair_acc_drop"] if not tag else g["heldout_acc_drop"])
-        cmp(tag + "画像 ECE", b.get("ece"), c.get("ece"), "higher", g["image_ece_rise"])
-        cmp(tag + "画像 NLL", b.get("nll"), c.get("nll"), "higher", g["image_nll_rise"])
-    for name in ("val", "jeval", "ja"):
-        b, c = base.get(name, {}), cand.get(name, {})
-        cmp(f"{name} 正答率", b.get("acc"), c.get("acc"), "lower", g["text_acc_drop"])
-        cmp(f"{name} ECE", b.get("ece"), c.get("ece"), "higher", g["text_ece_rise"])
-    b, c = base.get("val_kl", {}), cand.get("val_kl", {})
-    cmp("val_kl 教師KL", b.get("teacher_kl"), c.get("teacher_kl"), "higher", 0.0)
-    for k, bl in (base.get("latency_all", {}) or {}).items():
-        cl = (cand.get("latency_all", {}) or {}).get(k)
-        if cl and bl.get("p95") and cl.get("p95") and cl["p95"] > bl["p95"] * g["latency_p95_ratio"]:
-            bad.append(f"速さ {k} p95: {bl['p95']:.0f}ms → {cl['p95']:.0f}ms")
-    bm, cm = base.get("memory", {}).get("phys_footprint_peak_gb"), cand.get("memory", {}).get("phys_footprint_peak_gb")
-    if bm and cm and cm > bm + g["memory_gb_rise"]:
-        bad.append(f"メモリ: {bm:.2f}GB → {cm:.2f}GB")
-    return {"adopt": not bad, "worse": bad, "better": good, "tolerances": g}
+from .comparison import gate

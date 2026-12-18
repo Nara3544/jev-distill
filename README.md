@@ -4,7 +4,15 @@ Apple Silicon で画像と日本語の指示を読み、選択肢ごとの確率
 
 ## H2O の実験を再現する
 
-Python 3.12 と mlx-vlm 0.7.12 を使った Mac 向けの実験です。モデル、教材、学習済みアダプタ、外部コードは同梱していません。利用条件とコードを確認した上で、次の場所に別途用意してください。
+Apple Silicon の Mac 向けの実験です。モデル、教材、学習済みアダプタ、外部コードは同梱していません。利用条件とコードを確認した上で、次の場所に別途用意してください。
+
+環境は PyTorch 用の `.venv` とは別の `.venv-h2o`（Python 3.12）です。動作を確かめた版は `requirements-mac-h2o.lock.txt`（mlx 0.32.5、mlx-vlm 0.7.12、transformers 5.27.1、Pillow 13.0.0 など。mlx-vlm 0.7.12 は PyPI 配布のもので、配布元のリポジトリは Neywa-Labs/mlx-vlm）。入れるかどうかは本人が決めてください（ダウンロードあり）。
+
+```sh
+uv venv .venv-h2o --python 3.12
+uv pip install --python .venv-h2o/bin/python -r requirements-mac-h2o.lock.txt
+HF_HUB_OFFLINE=1 .venv-h2o/bin/python -m unittest discover -s tests   # モデルが無いテストは飛ばす
+```
 
 - [MLX 8bit 版](https://huggingface.co/netprojects/H2O-Lightning-4B-MLX-8bit) を `models/h2o-lightning-4b-8bit/` に配置します。公式 shim と tokenizer も必要です。
 - [MLX facade](https://github.com/internet-projects/h2o-lightning-mlx/tree/e6c9c12ecd66d5b9705a41da4d410ca423f5447b) を `vendor/h2o-lightning-mlx/` に配置します。画像テストではローカルの Python コードを読み込みます。
@@ -20,7 +28,25 @@ python scripts/h2o_visual_pairs.py models/h2o-mlp4-experimental
 
 [合成画面の測定結果](results/) は蒸留前のものです。左右を入れ替えた12組で、画像を縮小した場合の正答数は8bit版が24/24、言語側の一部を4bit化した試作版が22/24。実際の業務画面やJevと同条件での性能は未検証です。測定はMLX直接実行で、HTTP通信は含みません。
 
-蒸留は [train_h2o_student.py](scripts/train_h2o_student.py)、評価は [eval_h2o_student.py](scripts/eval_h2o_student.py) で開発中です。以下は以前の比較実験の記録です。以下のPyTorch環境はmmBERT用です。
+蒸留は [train_h2o_student.py](scripts/train_h2o_student.py)、評価は [eval_h2o_student.py](scripts/eval_h2o_student.py) で開発中です。
+
+## 比較と学習を再開するときの注意
+
+旧データと旧チェックポイントは比較に使いません。教材を用意する際は `prepare_data.py --out data/v2`、画像生成は `make_screen_pairs.py --out data/screens-v3` を使い、学習には新しい実験名を指定します。評価用の日本語問題を開発用の `--dev-ja` に流用しないでください。
+
+- 画像特徴は学習時に最大256件かつ256 MiBのLRUで管理します。`--vision-cache 0` または `--vision-cache-mib 0` で無効になります。参照確率生成時は既定で無効です。`--cache-reference` で有効にできます。これは特徴配列の論理容量で、プロセス全体の使用量とは異なります。キーは元画像の RGB 画素・画素の上下限・processor の設定から作り、ファイル名や更新時刻は使いません（画像を上書きしても古い特徴は使われません）。キャッシュが無効のときはキーも計算しません。
+- 評価時は `--repeat-cache-mib` を指定したときだけ同一画像の特徴を再利用します。選択肢の行の再利用はベンチ専用です。画素上限と8bit重みは変更しません。`scripts/bench_h2o_cache.py` で交互計測、`scripts/check_h2o_training_cache.py` で同じ初期値から4ステップの一致を確認できます。いずれもMLX直接実行でHTTPは含みません。
+- 評価CLIの `--compare` は新形式の基準結果を使います。結果には行ID・正解・教師分布・予測確率が含まれるため、外部公開前に内容を確認してください。判定（`jevdistill/comparison.py`）は `pass`・`reject`・`incomplete`（比較不成立、採用しない）の3つです。評価セット・設定（画素上限、プロンプト設定、ラベル、版、抽出数と乱数）・行の中身と並び・タグが基準と一致しない、行が飛ばされた、値が NaN や inf、確率が分布でない、結果の集計値が行から計算し直した値と合わない、一度に2つ以上を変えた、のどれかなら `incomplete` です。正誤は「予測の最大が1つだけで正解の位置」とし、予測の同率は誤答に数えます。画像には未見ひな形と書体のほか、`eval_tags` に `small_text`、`digits`、`similar_buttons`、`position_swap`、`anonymous_ui` を該当するものだけ付けます。各区分10行を暫定下限とし、合成画像だけでは実画面の条件を満たしません。実画像は匿名化して手元に保管してください。
+- 補助テスト ui32（[Issue #11](https://github.com/Nara3544/jev-distill/issues/11) の追記、評価専用）は、4 業務 × 正解の側（左右）× 緑枠の側（左右）の 16 画面です。各画面に回答文字の対応 2 通り（A=左・B=右と A=右・B=左）があり、計 32 問になります。緑枠は正解と無相関で、文字は同じ業務の画面で同じです。このため緑枠に従う、いつも A、いつも右、文字だけ、のどの近道でも 16/32 にとどまり、左右両方に正解する組は 0/16 です。生成は CPU と Pillow で行い、重みは読みません（macOS のヒラギノを使います）。`data/ui32/` は学習・教材・best 選定から読みません。
+  ```sh
+  .venv-h2o/bin/python scripts/make_ui32.py            # data/ui32/ に 16 枚と eval.jsonl・manifest.json。中身があれば止まる
+  .venv-h2o/bin/python scripts/make_ui32.py --replace  # 作り直す。旧版は data/ui32.old-<時刻> に退避（消さない）
+  python scripts/eval_h2o_student.py --name base --sets ja,screens,val,val_kl,jeval,ui32
+  python scripts/eval_h2o_student.py --name cand --adapter <LoRA のフォルダ> --sets ja,screens,val,val_kl,jeval,ui32 --compare <基準の結果 JSON>
+  ```
+  `--sets` に `ui32` を書いたときだけ使います。モデルを読む前に、manifest の行と画像の SHA-256、設計検査、近道の検算を確かめ、合わなければ止めます。基準と候補のどちらか一方だけが ui32 を含む、要求した結果が無い、要求していない結果がある、未知のセット名がある場合は `incomplete` です。ui32 の行は、ID・正解・画面の値・緑枠・対応・選択肢名・ラベル・プロンプトの要約が基準と一致する必要があります。shim が作った選択肢名が対応どおりに逆順でない場合や、同じ組の文字が違う場合も `incomplete` です。未回答は除外せずに誤答として数え、そのうえで `incomplete` にします。`reject` になるのは、新しい誤答、左右両方に正解していた組の退行、新しい順序反転（同じ画面で対応を入れ替えると選ぶ側が変わる）、新しい色反転（緑枠だけを入れ替えると選ぶ側が変わる）のどれかがあるときです。`gate` には本評価と ui32 の両方が入ります。`gate_ui32` は ui32 だけを見たふるいで、pass でも本評価の代わりにはなりません。テストは `python -m unittest tests.test_ui32` です（画像生成のテストは Pillow とヒラギノが無いと飛ばします）。
+
+以下は以前の比較実験の記録です。以下のPyTorch環境はmmBERT用です。
 
 ## 過去の実験と比較資料
 
@@ -84,15 +110,16 @@ Nemotron 3.5 Decision は Artificial Analysis の Decision Index で 66 と Jev 
 
 ## 手順（Mac で本人が実行する。ここではまだ何も入れていない）
 
-### 0. 準備（2026-12-17 済み：`.venv` に入れた。約0.9GB）
+### 0. 準備（2026-12-17 済み：`.venv` に入れた。約0.9GB。H2O の実験は上の `.venv-h2o`）
 ```bash
 cd jev-distill
 # 済み: uv venv .venv --python 3.12 && uv pip install --python .venv/bin/python -r requirements-mac.txt
 # 入れた版は requirements-mac.lock.txt（torch 2.15.0 / transformers 5.27.1 / datasets 5.2.0 / numpy 2.5.5）
 # 作り直すとき: uv pip install --python .venv/bin/python -r requirements-mac.lock.txt
 source .venv/bin/activate
-HF_HUB_OFFLINE=1 python -m unittest discover -s tests   # 25件。教材もモデルも取りに行かない
+HF_HUB_OFFLINE=1 python -m unittest tests.test_core tests.test_convert tests.test_pipeline   # 教材もモデルも取りに行かない
 ```
+`.venv` には Pillow が無いので、画像を扱うテストを含む全件は `.venv-h2o`（上の H2O の節）で `python -m unittest discover -s tests` として動かします。同じテストは GitHub Actions（`.github/workflows/offline-tests.yml`）でも numpy と Pillow だけで動かします。torch・mlx・モデル・macOS のフォントが要るテストは、無い環境では飛びます。
 `tests/test_pipeline.py` は、乱数初期化の小さな ModernBERT と手作りのトークナイザで
 `train_encoder.py`（MPS）→ `evaluate.py --fit-temperature` まで通す。`.venv-clef` と `.venv-h2o` は別のまま。
 

@@ -27,6 +27,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from jevdistill.convert import jeval_row, sii_row  # noqa: E402
 from jevdistill.overlap import OverlapIndex, check_targets  # noqa: E402
+from jevdistill.grouping import drop_touching, overlaps, take_families  # noqa: E402
 from jevdistill.schema import content_key, write_jsonl  # noqa: E402
 
 
@@ -109,36 +110,32 @@ def build_splits(tr, ev, lic, policy="strict", limit=0, seed=0, log=print, kl_ho
     train = convert("train")
     val = convert("validation", need="gold") if "validation" in tr else []
     val_from = "validation（公式。教師分布なし・正解あり）"
-    # train と同じ問・同じ族（group_id）が val に入っていたら val から外す
-    tr_keys = {content_key(r) for r in train}
-    tr_groups = {r.get("group_id") for r in train if r.get("group_id")}
-    n0 = len(val)
-    val = [r for r in val if content_key(r) not in tr_keys and not (r.get("group_id") and r["group_id"] in tr_groups)]
-    if n0 != len(val):
-        log(f"val: train と重複・同族のため {n0 - len(val)} 問を外した")
-    stats["val_dropped_train_overlap"] = n0 - len(val)
+    # 問題族（同じ本文の正規化キー、または同じ group_id で鎖状につながる行の全体）で分ける。
+    # 公式の評価（validation）を優先し、それと族でつながる行は train から外す。
+    n0 = len(train)
+    train, n_drop = drop_touching(train, val)
+    if n_drop:
+        log(f"train: 公式 val と同族のため {n_drop} 問を外した")
+    stats["train_dropped_val_family"] = n_drop
+    stats["val_dropped_train_overlap"] = 0
     val_kl = []
-    if kl_holdout and val:
-        # 教師分布への近さ（KL）を測るため、train から族（group_id）ごと kl_holdout 問ほどを取り分ける
-        groups = sorted({r.get("group_id") or r["id"] for r in train})
-        random.Random(seed + 1).shuffle(groups)
-        pick, n = set(), 0
-        size = {}
-        for r in train:
-            g = r.get("group_id") or r["id"]
-            size[g] = size.get(g, 0) + 1
-        for g in groups:
-            if n >= kl_holdout:
-                break
-            pick.add(g)
-            n += size[g]
-        val_kl = [r for r in train if (r.get("group_id") or r["id"]) in pick]
-        train = [r for r in train if (r.get("group_id") or r["id"]) not in pick]
-        log(f"val_kl: train から {len(val_kl)} 問（{len(pick)} 族）を取り分けた")
+    if kl_holdout and train:
+        # 教師分布への近さ（KL）を測るため、train から族ごと kl_holdout 問ほどを取り分ける（seed 固定）
+        val_kl, train = take_families(train, kl_holdout, seed + 1)
+        log(f"val_kl: train から {len(val_kl)} 問を族ごと取り分けた")
     if not val:
-        random.Random(seed).shuffle(train)
-        val, train = train[:2000], train[2000:]
-        val_from = "train の先頭 2000 問（シャッフル後）"
+        # 公式の val が無いときの代わり: 族ごとに 2000 問ほど（1族が train 全体の半分を超えるなら取らない）
+        n_val = min(2000, len(train) - max(1, len(train) // 10))  # 従来どおり 2000。ただし train を 1 割以上残す
+        val, train = take_families(train, n_val, seed, max_family=max(1, (len(train) + len(val_kl)) // 2))
+        val_from = f"train から族ごとに {n_val} 問ほど（seed 固定）"
+    if not train:
+        raise ValueError("族単位で分けると train が 0 問になる（同族の行が多すぎる）。--kl-holdout を減らすか教材を見直す")
+    if not val:
+        raise ValueError("族単位で分けられる val が 0 問（公式 val がなく、族が大きすぎる）")
+    bad = overlaps({"train": train, "val": val, "val_kl": val_kl})
+    if bad:
+        raise RuntimeError(f"分割をまたぐ族が残った: {bad[:3]}")
+    stats["family_split"] = {"train_rows_before": n0, "overlaps": 0}
     if limit:
         train, val, jeval = train[:limit], val[: max(200, limit // 10)], jeval[:limit]
         val_kl = val_kl[: max(200, limit // 10)]
@@ -198,6 +195,7 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="試し用に件数を絞る")
     ap.add_argument("--license-policy", default="strict", choices=sorted(POLICIES))
     ap.add_argument("--licenses", default=os.path.join(ROOT, "licenses.json"))
+    ap.add_argument("--out", default=None, help="書き出し先（省略時は config.json の data.out_dir）")
     ap.add_argument("--kl-holdout", type=int, default=1000, help="教師分布への近さを測るため train から取り分ける問数")
     args = ap.parse_args()
     cfg = json.load(open(args.config))
@@ -223,7 +221,7 @@ def main():
                                  (cfg["data"]["train_dataset"], cfg["data"]["eval_dataset"])}
     except Exception as e:  # noqa: BLE001
         manifest["revisions"] = f"取得できず: {type(e).__name__}"
-    out = os.path.join(ROOT, cfg["data"]["out_dir"])
+    out = args.out or os.path.join(ROOT, cfg["data"]["out_dir"])
     write_outputs(out, train, val, jeval, manifest)
     print(f"書き出し完了: {out}（train {len(train)} / val {len(val)} / jeval {len(jeval)}）")
 

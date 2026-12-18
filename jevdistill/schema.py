@@ -113,6 +113,8 @@ def normalize(row: dict, idx: int | str = 0) -> dict | None:
         "gold": _gold_from(row, options),
         "values": [float(v) for v in values] if values else None,
         "source": _first(row, ["source", "dataset"], None),
+        # 問題族の分割（jevdistill/grouping.py）に使う。無ければ None
+        "group_id": _first(row, ["group_id"], None),
     }
     gv = _first(row, ["gold_value"])
     if gv is not None:
