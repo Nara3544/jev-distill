@@ -58,7 +58,7 @@ def cmd_generate(a):
     except ValueError as e:
         raise SystemExit(str(e))
     templates = set(a.templates.split(",")) if a.templates else None
-    plan = core.plan_pairs(domains, rows, a.eval_pairs, a.dev_pairs, templates, dev_only_pairs=a.dev_only_pairs)
+    plan = core.plan_pairs(domains, rows, a.eval_pairs, a.dev_pairs, templates, dev_only_pairs=a.dev_only_pairs, dev_set=a.dev_set)
     args = {k: v for k, v in vars(a).items() if k != "func"}
     try:
         by_split, man, moved = core.build_dataset(a.out, plan, a.seed, replace=a.replace, args=args, check=not a.no_check)
@@ -210,6 +210,7 @@ def main():
     g.add_argument("--templates", default=None, help="ひな形をしぼる（カンマ区切り）")
     g.add_argument("--eval-pairs", type=int, default=core.DEFAULT_EVAL_PAIRS, help="ひな形ごとの eval の組数（固定）")
     g.add_argument("--dev-pairs", type=int, default=core.DEFAULT_DEV_PAIRS, help="ひな形ごとの dev の組数")
+    g.add_argument("--dev-set", choices=["v2","v3"], default="v2", help="v3 は日本語の dev 専用問題を追加")
     g.add_argument("--dev-only-pairs", type=int, default=0,
                    help="dev 専用のひな形（synth_devonly_*.py）ごとの dev の組数（既定 0 = 入れない）")
     g.add_argument("--replace", action="store_true", help="中身のある --out を <out>.old-<時刻> に退避して差し替える")

@@ -211,3 +211,15 @@ image と operation の dev は独立な族が 11 しかなく、改善サイク
 - ひな形と語彙は手書きで、族の数はひな形あたり 9〜64。大規模にすると族ごとの繰り返しが増える（名前・数字・背景は変わるが文型は同じ）。
 - 「お知らせに書かれた条件だけで判断する」型の問い（jb_except_target）は、常識的な例外と規則の文字どおりの読みがずれる場合がある（問いの文にその旨を書いている）。
 - 偏りの検査は記録した手がかりと簡単な文字の特徴だけを見る。語の袋などの学習した分類器での近道の検査はしていない。
+
+## 日本語の開発用評価を拡充する v3-small
+
+既定は v2。次の手順で営業日・数値・規程・読解の38族228問を dev に追加する。
+
+```sh
+.venv-h2o/bin/python scripts/make_lora_synth.py generate --out data/lora-synth/v3-small --scale 0.004 --dev-only-pairs 3 --dev-set v3
+.venv-h2o/bin/python scripts/make_lora_synth.py devcheck --data data/lora-synth/v3-small --base data/lora-synth/v2-small
+```
+
+日本語専門は計59族282問。旧54問は v2-small の dev の ID で抽出し、追加分と分けて報告する。
+候補と基準を必ず同じ版で測り直す。追加問題は選抜専用で学習や類題作成には使わない。

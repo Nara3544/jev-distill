@@ -216,5 +216,23 @@ class TestScreens(unittest.TestCase):
             shutil.rmtree(h.tmp, ignore_errors=True)
 
 
+
+class JapaneseDevelopmentOnly(unittest.TestCase):
+    def test_v3_extends_dev_only(self):
+        domains = ["ja_business", "deadline"]
+        core.load_templates(domains)
+        def plan(version):
+            return core.plan_pairs(domains, {}, 1, 1, dev_only_pairs=3, dev_set=version)
+        old, new = plan("v2"), plan("v3")
+        for split in ("train", "eval"):
+            self.assertEqual(old[split], new[split])
+        added = new["dev"].keys() - old["dev"].keys()
+        self.assertGreaterEqual(len(added), 30)
+        self.assertTrue(all(core.TEMPLATES[n].dev_only for n in added))
+        with tempfile.TemporaryDirectory() as td:
+            by, _, _ = core.build_dataset(os.path.join(td, "ds"), new, 20261218)
+            self.assertGreaterEqual(dv.families(by)["ja"]["added_families"], 30)
+
+
 if __name__ == "__main__":
     unittest.main()

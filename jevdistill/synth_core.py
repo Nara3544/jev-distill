@@ -74,12 +74,13 @@ class Template:
     """
 
     def __init__(self, name, domain, kind, qtype, families, pair, truth, render, eps=DEFAULT_EPS, state=None,
-                 dev_only=False, note=""):
+                 dev_only=False, note="", dev_set="v2"):
         assert domain in DOMAINS and kind in ("text", "image") and qtype in ("noul", "choice")
         self.name, self.domain, self.kind, self.qtype = name, domain, kind, qtype
         self.families = [tuple(str(x) for x in f) for f in families]
         if len(set(self.families)) != len(self.families):
             raise ValueError(f"{name}: 族の枠が重複している")
+        self.dev_set = dev_set
         self.dev_only, self.note = bool(dev_only), note
         if len(self.families) < 5 and not self.dev_only:
             raise ValueError(f"{name}: 族が少なすぎる（eval / dev / train に分けられない）")
@@ -99,7 +100,7 @@ def register(t: Template):
 
 def load_templates(domains=DOMAINS):
     """必要な分野のひな形を読み込む。画像の分野だけ Pillow を要する。"""
-    from . import synth_devonly_text, synth_text  # noqa: F401
+    from . import synth_devonly_ja, synth_devonly_text, synth_text  # noqa: F401
     if set(domains) & IMAGE_DOMAINS:
         from . import synth_devonly_screens, synth_screens  # noqa: F401
     return {k: t for k, t in TEMPLATES.items() if t.domain in domains}
@@ -452,12 +453,14 @@ def parse_counts(s):
     return out
 
 
-def plan_pairs(domains, train_rows: dict, eval_pairs, dev_pairs, templates=None, dev_only_pairs=0):
+def plan_pairs(domains, train_rows: dict, eval_pairs, dev_pairs, templates=None, dev_only_pairs=0, dev_set="v2"):
     """{split: {template: 組数}}。train は分野の行数をひな形に均等に割る（端数は名前順の先頭から）。
     dev_only_pairs: dev 専用のひな形ごとの dev の組数（0 で入れない）。既存のひな形の組数と中身には影響しない。"""
     plan = {s: {} for s in SPLIT_ORDER}
     for d in domains:
         for n in templates_of(d, dev_only=True) if dev_only_pairs > 0 else ():
+            if TEMPLATES[n].dev_set == "v3" and dev_set != "v3":
+                continue
             if not templates or n in templates:
                 plan["dev"][n] = dev_only_pairs
         names = templates_of(d)
@@ -483,7 +486,7 @@ def code_sha() -> str:
     """生成に使うコード（このファイル・ひな形・共通レンダラー）の指紋。eval の固定の確認に使う。"""
     h = hashlib.sha256()
     for p in ("jevdistill/synth_core.py", "jevdistill/synth_text.py", "jevdistill/synth_screens.py",
-              "jevdistill/synth_devonly_text.py", "jevdistill/synth_devonly_screens.py", "scripts/make_screen_pairs.py"):
+              "jevdistill/synth_devonly_ja.py", "jevdistill/synth_devonly_text.py", "jevdistill/synth_devonly_screens.py", "scripts/make_screen_pairs.py"):
         fp = os.path.join(ROOT, p)
         if os.path.exists(fp):
             h.update(p.encode())
