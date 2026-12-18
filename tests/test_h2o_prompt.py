@@ -2,6 +2,7 @@
 
     .venv-h2o/bin/python -m unittest tests/test_h2o_prompt.py
 """
+import importlib.util
 import json
 import os
 import sys
@@ -14,9 +15,10 @@ sys.dont_write_bytecode = True
 from jevdistill.h2o_prompt import DEFAULT_MODEL, H2OPrompt, permute, row_to_question, unpermute  # noqa: E402
 
 HAVE_MODEL = os.path.exists(os.path.join(DEFAULT_MODEL, "h2o_lightning_shim.py"))
+HAVE_TRANSFORMERS = importlib.util.find_spec("transformers") is not None
 
 
-@unittest.skipUnless(HAVE_MODEL, "H2O のモデルフォルダがない")
+@unittest.skipUnless(HAVE_MODEL and HAVE_TRANSFORMERS, "H2O のモデルフォルダか transformers がない")
 class TestH2OPrompt(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

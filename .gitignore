@@ -1,6 +1,11 @@
 # Publish only project sources and curated reports.
 /*
 !/.gitignore
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/*.yml
 !/README.md
 !/CLEF_ON_MAC.md
 !/LICENSES.md
@@ -17,7 +22,19 @@
 /scripts/*
 !/scripts/*.py
 !/scripts/*.sh
+!/scripts/*.plist
 /jevdistill/*
 !/jevdistill/*.py
 /tests/*
 !/tests/test_*.py
+
+!/DELTA_FAST.md
+!/TEXT_BATCH.md
+!/EXPERT_ROUTER.md
+!/IMPROVEMENT_CYCLE.md
+!/LORA_SYNTH.md
+!/INDEPENDENT_BENCH.md
+!/ONDEMAND.md
+!/VISION_LOADING.md
+!/VISION_CASCADE.md
+!/LORA_FUSION.md

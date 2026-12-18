@@ -18,7 +18,7 @@ sys.path.insert(0, ROOT)
 
 from jevdistill import memory, schema  # noqa: E402
 
-HOLD = {"medqa", "case_hold", "ecthr_a", "ecthr_b", "ledgar", "scotus", "unfair_tos", "headqa", "cmb", "jevforge"}
+HOLD = {"medqa", "case_hold", "ecthr_a", "ecthr_b", "ledgar", "scotus", "unfair_tos", "headqa", "cmb", "jevforge", "openbookqa"}
 HAS_TORCH = importlib.util.find_spec("torch") is not None and importlib.util.find_spec("transformers") is not None
 OFFLINE = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
 
@@ -87,7 +87,7 @@ class TestPrepareData(unittest.TestCase):
 
     def test_split_from_train_not_counted_as_train(self):
         # validation が無いときは train から 2000 問を val に回す。val に回した分を used に数えない
-        tr = {"train": [row(i, "aqua") for i in range(2100)] + [row(i, "openbookqa") for i in range(300)]}
+        tr = {"train": [row(i, "aqua") for i in range(2100)] + [row(i, "qasc") for i in range(300)]}
         quiet = lambda *a, **k: None  # noqa: E731
         train, val, _, man = self.pd.build_splits(tr, self.ev, self.lic, "strict", log=quiet)
         self.assertEqual(len(val), 2000)

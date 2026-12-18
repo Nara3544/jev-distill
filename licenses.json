@@ -23,7 +23,7 @@
     "medmcqa":        {"tier": "ok", "license": "Apache-2.0", "upstream": "openlifescienceai/medmcqa", "checked": "HFカード"},
     "medqa":          {"tier": "hold", "license": "CC-BY-4.0（HFの複製版の表示。原典 jind11/MedQA は未確認）", "upstream": "MedQA", "checked": "HFカード（複製版）", "hold_reason": "HF の複製版の表示だけ。原典 jind11/MedQA は未確認"},
     "nlu-eval-68":    {"tier": "ok", "license": "CC-BY-4.0", "upstream": "xliuhw/NLU-Evaluation-Data", "checked": "GitHub"},
-    "openbookqa":     {"tier": "ok", "license": "Apache-2.0", "upstream": "allenai/OpenBookQA", "checked": "GitHub"},
+    "openbookqa":     {"tier": "hold", "license": "unknown（データの公式カード）", "upstream": "allenai/OpenBookQA", "checked": "GitHub（コードは Apache-2.0）", "hold_reason": "データの公式カードは license unknown。licenses.json の Apache-2.0 はコードの許諾で、データ固有の許諾根拠が未確認（2026-12-17）"},
     "qasc":           {"tier": "ok", "license": "CC-BY-4.0", "upstream": "allenai/qasc", "checked": "SOURCES.json と HFカード"},
     "winogrande":     {"tier": "ok", "license": "Apache-2.0", "upstream": "allenai/winogrande", "checked": "GitHub"},
 

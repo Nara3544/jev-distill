@@ -32,10 +32,12 @@ python scripts/clef_bench.py --model models/clef-flash-4bit
 
 目安（他の Mac の実測）: M5 Pro・M5 Max で文字1,000字句ほど約0.3秒、ピーク 7〜8.6GB。Air はこれより遅い見込み。画像は未計測。
 
-## 4. 常駐させて他のアプリから呼ぶ（任意）
+## 4. 必要なときだけ他のアプリから呼ぶ（任意）
+
+使い終わったらサーバーを起動したターミナルで Ctrl+C を押してください。
 ```bash
 cd models/clef-flash-4bit
-python clef_mlx.py serve --port 8000
+python clef_mlx.py serve --host 127.0.0.1 --port 8000
 ```
 別のターミナルから:
 ```bash
