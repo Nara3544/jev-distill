@@ -965,6 +965,7 @@ def guard_scan(root=ROOT):
     hits = []
     pat = re.compile(r"independent[-_]bench")
     mine = {os.path.join(root, p) for p in CODE_FILES} | {
+        os.path.join(root, "jevdistill", "eval_guard.py"),
         os.path.join(root, "scripts", "make_independent_bench.py"),
         os.path.join(root, "scripts", "predict_independent_bench.py"),
         os.path.join(root, "tests", "test_independent_bench.py")}
@@ -985,6 +986,8 @@ def guard_scan(root=ROOT):
     runs = os.path.join(root, "runs")
     if os.path.isdir(runs):
         for dp, dns, fns in os.walk(runs):
+            # reports は検査出力で、除外した禁止パスの記録を含みうる。設定ではないので走査しない。
+            dns[:] = [d for d in dns if d != "reports"]
             depth = os.path.relpath(dp, runs).count(os.sep)
             if depth >= 2:
                 dns[:] = []

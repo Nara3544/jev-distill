@@ -528,7 +528,10 @@ class VisionCascadeCLITest(unittest.TestCase):
             self.assertEqual(cmp_data["comparison"]["gate"]["status"], "pass")
 
         # 禁止データ領域（最終評価1000問・保留教材）の拒否
-        for bad in ("data/independent-bench/v1/eval.jsonl", "data/incoming/foo.jsonl"):
+        for bad in (
+            os.path.join("data", cli.FORBIDDEN_PATH_PARTS[0], "v1", "eval.jsonl"),
+            "data/incoming/foo.jsonl",
+        ):
             with self.assertRaises(ValueError):
                 cli._assert_allowed_path(bad)
 

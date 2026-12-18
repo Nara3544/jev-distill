@@ -399,6 +399,18 @@ class TestLeakGuards(unittest.TestCase):
                 fh.write("DATA = 'data/independent-bench/v1/eval.jsonl'\n")
             self.assertEqual(ib.guard_scan(td), ["scripts/train_x.py"])
 
+    def test_guard_scan_skips_reports_and_allows_guard_module(self):
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "jevdistill"))
+            with open(os.path.join(td, "jevdistill", "eval_guard.py"), "w") as fh:
+                fh.write("PARTS = ('independent-bench',)\n")
+            os.makedirs(os.path.join(td, "runs", "exp", "reports"))
+            with open(os.path.join(td, "runs", "exp", "reports", "summary.json"), "w") as fh:
+                fh.write('{"excluded": "data/independent-bench/v1/eval.jsonl"}')
+            with open(os.path.join(td, "runs", "exp", "run_config.json"), "w") as fh:
+                fh.write('{"train": "data/independent-bench/v1/eval.jsonl"}')
+            self.assertEqual(ib.guard_scan(td), ["runs/exp/run_config.json"])
+
     def test_repo_code_does_not_reference_bench(self):
         self.assertEqual(ib.guard_scan(ROOT), [])
 

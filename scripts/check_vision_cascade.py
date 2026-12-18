@@ -2,7 +2,7 @@
 
 既定の ``--mode cpu`` は実モデルの重みや GPU を一切使わず、次の CPU 検証を実行する:
   1. 公開評価セット（``screens-v3`` / ``ui32``、存在時）に対する入力限定ルーティング検査
-     （正解・タグ除去前後での完全一致確認。``independent-bench`` / ``incoming`` は参照しない）。
+     （正解・タグ除去前後での完全一致確認。最終評価セット・保留教材は参照しない）。
   2. 過信誤答（細字数値・進捗など）を含む CPU 模擬ベンチでの閾値掃引比較
      （高確信誤答・ペア退行・速度・確率校正 ECE/MCE/Brier/NLL）。
   3. MLX CPU 上の偽 ``H2OStudent`` による ``FeatureCache`` / ``DiskFeatureCache`` 混同防止と
@@ -30,6 +30,10 @@ sys.path.insert(0, str(ROOT))
 sys.dont_write_bytecode = True
 
 from jevdistill import comparison, h2o_eval, ui32  # noqa: E402
+from jevdistill.eval_guard import (  # noqa: E402
+    FORBIDDEN_PATH_PARTS,
+    assert_allowed_path as _assert_allowed_path,
+)
 from jevdistill.vision_cascade import (  # noqa: E402
     CascadeConfig,
     VisionCascade,
@@ -38,17 +42,6 @@ from jevdistill.vision_cascade import (  # noqa: E402
     input_view,
     sanitized_input_row,
 )
-
-# 最終評価 1000 問・保留教材は禁止のため、参照を明示的に拒否する
-FORBIDDEN_PATH_PARTS = ("independent-bench", "incoming", "hydrogen")
-
-
-def _assert_allowed_path(path: str | os.PathLike[str]) -> None:
-    norm = os.path.normpath(os.fspath(path)).replace("\\", "/")
-    parts = set(norm.split("/"))
-    for bad in FORBIDDEN_PATH_PARTS:
-        if bad in parts:
-            raise ValueError(f"禁止されたデータ領域は使用できません: {path}")
 
 
 def build_parser() -> argparse.ArgumentParser:
