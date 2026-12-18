@@ -138,120 +138,68 @@ def _fam_tuple(t, fid):
     return fam
 
 
-POSITION_RULE = "remedial-joint-minimize-v2"
+POSITION_RULE = "remedial-global-balance-v3"
 
 
-class _PositionPlanner:
-    """類題の choice の正解位置を決める。PairBuilder.pos_counter の代わりに置く。
+def _assign_positions(items, rng) -> list:
+    """類題の choice の正解位置を、全部の組がそろってからまとめて決める。
 
-    PairBuilder.build() は `pos_counter[n] % n` を row -0 の正解位置 w にし、row -1 の正解は残りの選択肢を乱数で
-    並べた中の位置 q（0..n-2）から決まる（q < w なら q、そうでなければ q + 1）。q と、名前・数字・背景を決める
-    乱数の流れは w に左右されない。そこで、まず w = 0 で試しに作って q を知り（probe）、同じ乱数の状態から
-    選んだ w で作り直す（make_remedial）。こうすると 2 行の正解位置の組 (w, row -1 の位置) を両方とも数えて選べる。
+    items: [(n, template, j)]（n は選択肢の数、j は元の行ごとの類題の番号）。
+    戻り: 各組の (row -0 の正解位置, row -1 の正解位置)。2 つは必ず違う（対照ペアは正解の選択肢が違う）。
 
-    以前の make_remedial は元の行ごとに PairBuilder を作り直し、数も進めなかったので、row -0 の正解が
-    いつも先頭だった。improvement_cycle.make_remedial_balanced は数を進めるが、位置が 0,1,2,… と周期的に回る
-    （組の番号 mod n・直前の組の位置で当たる）。
+    1 組ずつ順に「少ない位置」を選ぶと、直前と同じ位置が出にくいという順番の手がかりが残る。そこで、均等な位置の
+    列を (n, template, j) の順に並べた組へ続けて配り、同じ (n, template, j) の中で混ぜる。列は n 個ごとに
+    どちらの行も全部の位置を 1 回ずつ含むので、n・n とひな形・さらに j ごとのどれで数えても、位置ごとの数の差は
+    row -0 が 1 以内、row -1 が 2 以内になる。"""
+    groups = defaultdict(list)
+    for i, key in enumerate(items):
+        groups[key].append(i)
+    out, decks = [None] * len(items), {}
 
-    選び方: いくつかの集計（選択肢の数・ひな形・ペア内の行・類題の番号 j・同じ元の行）で、選んだときの偏り
-    （各集計のその位置の数の重みつきの和）を計算し、最小から SLACK 以内の位置から seed で決まる別の乱数で
-    1 つ選ぶ（決定的な最小化だけだと「直前と同じ位置は来ない」という順番の手がかりが残るため）。"""
+    def deck(n):
+        names = list(range(n))
+        rng.shuffle(names)  # 端数がいつも同じ位置に付かないように
+        while True:
+            shifts = list(range(1, n))
+            rng.shuffle(shifts)
+            for s in shifts:
+                for k in range(n):
+                    yield names[k], names[(k + s) % n]
 
-    # (集計の範囲, 重み)。各範囲で row -0 と row -1 の位置をそれぞれ数える（"all" は 2 行をまとめて数える）
-    MARGINALS = (("n", 1.0), ("template", 2.0), ("j", 1.0), ("source", 1.0))
-    SLACK = 6.0
-
-    def __init__(self, seed, round_):
-        self.seed, self.round_ = seed, round_
-        self.counts = defaultdict(Counter)
-        self.cur = None
-        self.chosen = {}
-        self.probing = False
-
-    def begin(self, template, source_pair, j, pair_id):
-        self.cur = {"template": template, "source": source_pair, "j": j, "pair_id": pair_id}
-        self.chosen = {}
-
-    def _keys(self, n):
-        c = self.cur
-        sub = {"n": (), "template": (c["template"],), "j": (c["j"],), "source": (c["template"], c["source"])}
-        return [((scope, n) + sub[scope], wt) for scope, wt in self.MARGINALS]
-
-    def __getitem__(self, n):
-        if self.probing:
-            return 0
-        if n not in self.chosen:
-            raise RuntimeError(f"{self.cur['pair_id']}: {n} 択の正解位置を決める前に作ろうとした")
-        return self.chosen[n]
-
-    @staticmethod
-    def row1_pos(q, w):
-        return q if q < w else q + 1
-
-    def decide(self, probe_rows):
-        """w = 0 で作った行から row -1 の q を読み、w を決める。戻り: w"""
-        n = len(probe_rows[0]["gold"])
-        if probe_rows[0]["gold"].index(1.0) != 0:
-            raise RuntimeError(f"{probe_rows[0]['id']}: 試しに作った行の正解が先頭でない（PairBuilder の並べ方が変わった？）")
-        q = probe_rows[1]["gold"].index(1.0) - 1
-        keys = self._keys(n)
-        cost = []
-        for w in range(n):
-            p1 = self.row1_pos(q, w)
-            c = 0.0
-            for k, wt in keys:
-                c += wt * (self.counts[k + ("row0",)][w] + self.counts[k + ("row1",)][p1]
-                           + self.counts[k + ("all",)][w] + self.counts[k + ("all",)][p1])
-            cost.append(c)
-        lo = min(cost)
-        cand = [w for w in range(n) if cost[w] <= lo + self.SLACK + 1e-9]
-        rng = core.rng_for(self.seed, "remedial-position", self.round_, self.cur["pair_id"], n)
-        self.chosen[n] = cand[rng.randrange(len(cand))]
-        return self.chosen[n]
-
-    def commit(self, rows):
-        if rows[0]["type"] != "choice":
-            return
-        n = len(rows[0]["gold"])
-        got = [r["gold"].index(1.0) for r in rows]
-        if got[0] != self.chosen.get(n):
-            raise RuntimeError(f"{rows[0]['id']}: 正解位置 {got[0]} が決めた位置 {self.chosen.get(n)} と違う")
-        for k, _wt in self._keys(n):
-            self.counts[k + ("row0",)][got[0]] += 1
-            self.counts[k + ("row1",)][got[1]] += 1
-            self.counts[k + ("all",)][got[0]] += 1
-            self.counts[k + ("all",)][got[1]] += 1
+    for key in sorted(groups):
+        n, idx = key[0], groups[key]
+        if n not in decks:
+            decks[n] = deck(n)
+        got = [next(decks[n]) for _ in idx]
+        rng.shuffle(got)
+        for i, pos in zip(idx, got):
+            out[i] = pos
+    return out
 
 
-def _same_but_order(a_rows, b_rows):
-    """選択肢の並びのほかは同じ行か（試しに作った行と作り直した行の照合）。"""
-    for a, b in zip(a_rows, b_rows):
-        ka, kb = core.option_keys_of(a), core.option_keys_of(b)
-        if (a["rule"] != b["rule"] or a.get("state") != b.get("state") or sorted(ka) != sorted(kb)
-                or ka[a["gold"].index(1.0)] != kb[b["gold"].index(1.0)] or a.get("eval_tags") != b.get("eval_tags")):
-            return False
-    return len(a_rows) == len(b_rows)
-
-
-def _build_planned(pb, planner, rng, fam, pid, force):
-    """planner で正解位置を決めて 1 組作る。戻りは PairBuilder.build と同じ。"""
-    state = rng.getstate()
-    planner.probing = True
-    try:
-        res = pb.build(rng, fam, pid, 0, force=force, fonts=core.FONTS_TRAIN)
-    finally:
-        planner.probing = False
-    if res is None or res[0][0]["type"] != "choice":
-        if res is not None:
-            planner.chosen = {}
-        return res
-    after = rng.getstate()
-    planner.decide(res[0])
-    rng.setstate(state)
-    res2 = pb.build(rng, fam, pid, 0, force=force, fonts=core.FONTS_TRAIN)
-    if res2 is None or rng.getstate() != after or not _same_but_order(res[0], res2[0]):
-        raise RuntimeError(f"{pid}: 正解位置だけを変えて作り直せなかった（PairBuilder の乱数の使い方が変わった？）")
-    return res2
+def _place_answers(pb, rows, pos):
+    """choice の組の選択肢を並べ替えて、row -v の正解を pos[v] に置く（2 行の選択肢の並びは同じ）。正解の選択肢では
+    ないものの順は変えない。文章・画像・ルールは選択肢の並びを使わないので変わらない。並びから決まる欄
+    （gold・rule_soft・cues の gold_pos・文字の content_keys）は生成と同じ関数で計算し直す。"""
+    keys = core.option_keys_of(rows[0])
+    answers = [keys[r["gold"].index(1.0)] for r in rows]
+    if len(rows) != 2 or core.option_keys_of(rows[1]) != keys or answers[0] == answers[1] or pos[0] == pos[1]:
+        raise RuntimeError(f"{rows[0]['pair_id']}: 正解位置を決められない組（選択肢の並びか正解がそろっていない）")
+    rest = iter([k for k in keys if k not in answers])
+    order = [answers[pos.index(i)] if i in pos else next(rest) for i in range(len(keys))]
+    for r, want in zip(rows, pos):
+        if "q" in r:
+            r["q"] = dict(r["q"], criteria={k: r["q"]["criteria"][k] for k in order})
+        else:
+            text = dict(zip(keys, r["options"]))
+            r["options"], r["option_keys"] = [text[k] for k in order], list(order)
+        r["gold"] = core.gold_vector(pb.t, r)
+        if r["gold"].index(1.0) != want:
+            raise RuntimeError(f"{r['id']}: 並べ替えた後の正解位置がルールの正解と合わない")
+        r["rule_soft"] = core.soft_from_gold(r["gold"], pb.t.eps)
+        r["cues"]["gold_pos"] = want
+    if pb.t.kind == "text":
+        pb._text_keys(rows)
 
 
 def answer_position_report(rows) -> dict:
@@ -278,7 +226,8 @@ def answer_position_report(rows) -> dict:
 
 def make_remedial(dataset_root, mist, out_root, seed, *, per_item=2, round_=1, max_new=0, replace=False):
     """mist: mistakes() の戻り（または同じ形）。戻り: (rows, manifest)。out_root にフォルダごと作る。
-    choice の正解位置は _PositionPlanner で決める（先頭に固定しない・周期にしない・seed で再現する）。"""
+    choice の正解位置は、全部の組を作ってから _assign_positions でまとめて決める（ペア内の行ごとに均等・周期なし・
+    seed で再現する）。"""
     by_split = core.load_dataset(dataset_root)
     rows_by_id = {r["id"]: r for v in by_split.values() for r in v}
     bad = [m["id"] for m in mist if rows_by_id.get(m["id"], {}).get("split") != "train"]
@@ -300,6 +249,7 @@ def make_remedial(dataset_root, mist, out_root, seed, *, per_item=2, round_=1, m
     stage = tempfile.mkdtemp(prefix=f".{os.path.basename(out_root)}.staging-", dir=parent)
     try:
         new_rows = []
+        choices = []  # 正解位置を後で決める組: (pb, 行, (選択肢の数, ひな形, j))
         srcs = []
         seen_pairs = set()
         for m in mist:
@@ -308,7 +258,6 @@ def make_remedial(dataset_root, mist, out_root, seed, *, per_item=2, round_=1, m
                 continue
             seen_pairs.add(src["pair_id"])
             srcs.append((src, m.get("reason")))
-        planner = _PositionPlanner(seed, round_)
         builders, exhausted = {}, 0
         for src, reason in srcs:
             t = core.TEMPLATES[src["template"]]
@@ -316,17 +265,15 @@ def make_remedial(dataset_root, mist, out_root, seed, *, per_item=2, round_=1, m
             pb = builders.get(t.name)
             if pb is None:
                 pb = builders[t.name] = core.PairBuilder(t, "train", seed, stage, out_root)
-                pb.pos_counter = planner
             force = dict(src["rule"].get("structure") or {})
             for j in range(per_item):
                 if max_new and len(new_rows) >= max_new * 2:
                     break
                 pid = f"{src['pair_id']}-r{round_}-{j}"
-                planner.begin(t.name, src["pair_id"], j, pid)
                 rng = core.rng_for(seed, "remedial", round_, src["pair_id"], j)
                 got = None
                 for _ in range(core.MAX_ATTEMPTS):
-                    res = _build_planned(pb, planner, rng, fam, pid, force)
+                    res = pb.build(rng, fam, pid, 0, force=force, fonts=core.FONTS_TRAIN)
                     if res is None:
                         continue
                     rs, keys, canv = res
@@ -340,14 +287,18 @@ def make_remedial(dataset_root, mist, out_root, seed, *, per_item=2, round_=1, m
                     exhausted += 1
                     continue  # 族が尽きた（数を manifest に残す）
                 rs, ck, canv = got
-                planner.commit(rs)
-                pb.save(rs, canv)
                 used |= ck
+                pb.save(rs, canv)
+                if rs[0]["type"] == "choice":
+                    choices.append((pb, rs, (len(rs[0]["gold"]), t.name, j)))
                 for r in rs:
                     r["remedial_of"] = src["id"]
                     r["remedial_reason"] = reason
                     r["remedial_round"] = round_
                 new_rows += rs
+        where = _assign_positions([c[2] for c in choices], core.rng_for(seed, "remedial-position", round_))
+        for (pb, rs, _key), pos in zip(choices, where):
+            _place_answers(pb, rs, pos)
         new_rows.sort(key=lambda r: r["id"])
         core.write_jsonl(os.path.join(stage, "train.jsonl"), new_rows)
         rep = core.check_rows({"train": new_rows, **{s: by_split[s] for s in ("eval", "dev") if s in by_split}},
