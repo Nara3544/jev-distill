@@ -4,7 +4,7 @@ CPU だけで動く（予測と学習は GPU なので、このコマンドは�
 train --execute を付けたときだけ実行する）。ネットワークに出ない。既定で nice 10 で動く（本番学習の邪魔をしない）。
 
   W=data/improvement_cycle/ja-c1
-  .venv-h2o/bin/python scripts/improvement_cycle.py init --work $W --dataset data/lora-synth/v1-small --expert ja
+  .venv-h2o/bin/python scripts/improvement_cycle.py init --work $W --dataset data/lora-synth/v2-small --expert ja
   .venv-h2o/bin/python scripts/improvement_cycle.py status --work $W            # 次にすること（予測のコマンドも出す）
   .venv-h2o/bin/python scripts/improvement_cycle.py analyze --work $W --pred <基準の train 予測>.jsonl
   .venv-h2o/bin/python scripts/improvement_cycle.py remedial --work $W

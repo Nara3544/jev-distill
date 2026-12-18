@@ -25,7 +25,7 @@
   - `rule_soft` … gold を eps=0.03 だけ平らにした分布（ラベル平滑化）。モデルの教師確率ではない。`export --text-target rule_soft` のときだけ `target` に写し、`target_kind: "rule_soft"` を付ける。`target` が入っているのに `target_kind` が無い行は検査で誤りにする。
   - `label_source: "rule"`。
 - **近似対照ペア。** 1 組 2 問。同じ族・同じ名前や日付・同じ背景のまま、判定に効く 1 か所だけを変えて正解を反転させる。画像の組は state と問いが完全に同じで画像だけが違う（文字だけでは当てられない）。文字の組は問いと選択肢が同じで、本文の 1 か所（否定の形、例外に当たるか、境界の 1 分・1 円、ドメインの 1 文字など）だけが違う。
-- **問題族単位の隔離。** 族 = ひな形 × 文面の枠（シナリオ・言い回し・表示様式など）。族の鍵のハッシュ順に、各ひな形の族の約 2 割を eval、1 割を dev、残りを train に固定で割り当てる（族は分割をまたがない）。さらに、数字を 0 にそろえた本文の骨格（`family_keys`）が分割をまたがないこと、内容の鍵（`content_keys`: 本文・画素のハッシュ）が組をまたいで重ならないことを確かめる。eval は train / dev で使わない書体（ヒラギノ丸ゴ）を半分の組で使う（screens-v3 と同じ方針）。
+- **問題族単位の隔離。** 族 = ひな形 × 文面の枠（シナリオ・言い回し・表示様式など）。族の鍵のハッシュ順に、各ひな形の族の約 2 割を eval、1 割を dev、残りを train に固定で割り当てる（族は分割をまたがない）。例外は dev 専用のひな形（`dev_only`）で、1 つのひな形が 1 族になり、全部が dev に入る（「dev だけを広げた版」）。さらに、数字を 0 にそろえた本文の骨格（`family_keys`）が分割をまたがないこと、内容の鍵（`content_keys`: 本文・画素のハッシュ）が組をまたいで重ならないことを確かめる。eval は train / dev で使わない書体（ヒラギノ丸ゴ）を半分の組で使う（screens-v3 と同じ方針）。
 - **評価の固定。** 乱数は (seed, 分割, ひな形) ごとに独立で、eval → dev → train の順に作る。eval は train の件数にも、ほかの分野を作るかどうかにも、出力先の場所にも左右されない。`eval_lock.json`（行の中身の sha256〔画像は出力先からの相対パス〕、画像のバイト列の sha256、生成コードの sha256）で確かめる。
 - **偏り対策。**
   - choice の正解の位置は組ごとに順に回す（画面上の位置とは独立に選択肢を並べ替える）。
@@ -41,10 +41,12 @@
 | `jevdistill/synth_core.py` | 登録・乱数・族の割り当て・組の作成・正解ベクトル・鍵・全体の生成・manifest・検査・偏り・既存評価との重なり |
 | `jevdistill/synth_text.py` | 文字のひな形（ja_business / deadline / safety）。標準ライブラリだけ |
 | `jevdistill/synth_screens.py` | 画像のひな形（screen / action / state_change）。screens-v3 の Canvas・配色・書体を共通で使う。Pillow が要る |
+| `jevdistill/synth_devonly_text.py`, `jevdistill/synth_devonly_screens.py` | dev 専用の問題族（安全判断 9、画像 25） |
+| `jevdistill/synth_devonly.py` | dev だけを広げた版の検査（元の分割との一致・族どうしの違い・既存データとの重なり・族の数） |
 | `jevdistill/synth_score.py` | 予測の採点、train の誤答・過信の抽出、類題、学習の経路への書き出し、学習側の分け方と shim での互換確認 |
-| `scripts/make_lora_synth.py` | CLI（generate / check / score / remedial / export / baseline） |
+| `scripts/make_lora_synth.py` | CLI（generate / check / devcheck / score / remedial / export / baseline） |
 | `scripts/predict_lora_synth.py` | H2O（元の 8bit か LoRA）で、予測と出どころの記録（`<予測>.prov.json`。`IMPROVEMENT_CYCLE.md` を参照）を書く。**MLX でモデルを読む（GPU）。今回は動かしていない** |
-| `tests/test_lora_synth.py` | テスト（CPU だけ、一時フォルダだけに書く） |
+| `tests/test_lora_synth.py`, `tests/test_synth_devonly.py` | テスト（CPU だけ、一時フォルダだけに書く） |
 
 出力（例 `data/lora-synth/v1-small/`）: `train.jsonl`, `dev.jsonl`, `eval.jsonl`, `<split>/*.png`, `manifest.json`, `eval_lock.json`, `check_report.json`。
 中身のあるフォルダには書かない（隣の作業フォルダで全部を作ってから差し替える。`--replace` のときだけ旧フォルダを `<out>.old-<時刻>` に退避）。
@@ -129,6 +131,75 @@ E=data/lora-synth/v1-small-export
   画像 dev 54 行。生成した 636 行すべてで本番 shim の問いとラベル数が作れた（トークナイザ・重みは読まない）。
 - 先頭の選択肢を 0.9 で選ぶ決定則（モデルではない）: 正答率 0.44〜0.45、ペア正答率 0.0（位置の近道では通らない）。
   これを使って score → mistakes → remedial を一巡させ、120 組の類題ができ、元データと合わせた検査で誤り 0。
+
+## dev だけを広げた版（v2-small、2026-12-18）
+
+image と operation の dev は独立な族が 11 しかなく、改善サイクルの選抜（20 族以上）に届かなかった。
+`data/lora-synth/v2-small` は、v1-small に **dev 専用の問題族を 34 足した版**。どちらの専門も 28 族になる。
+
+- train 240 行・eval 264 行・元の dev 132 行は v1-small と同じ（行の中身と画像の sha256 が全行一致。行に書かれた画像の置き場所だけが違う）。
+  `v1-small/eval_lock.json` の行と画像の指紋とも一致する。足したのは dev の 204 行（34 族 × 3 組 × 2 問）だけ。
+- 1 ひな形 = 1 族 = 1 つの判定の規則。名前・数字・言い回しだけを変えたものは別の族に数えない。
+- train / eval / 類題では作れない（`PairBuilder` と `check_rows` が止める）。`generate` の既定（`--dev-only-pairs 0`）の出力も変わらない。
+- 正解は規則から計算する。教師モデル・外部教材・過去の train の文は使っていない。
+
+```sh
+.venv-h2o/bin/python scripts/make_lora_synth.py generate --out data/lora-synth/v2-small --scale 0.004 --dev-only-pairs 3
+.venv-h2o/bin/python scripts/make_lora_synth.py devcheck --data data/lora-synth/v2-small --base data/lora-synth/v1-small
+```
+
+| 専門 | 分野 | 族 | 判定の規則 |
+|---|---|---|---|
+| image | screen | `dx_sc_analog_clock` | 長針と短針の角度から時刻を読む |
+| image | screen | `dx_sc_breadcrumb_parent` | 階層の道すじの表示から、現在地の 1 つ上を読む |
+| image | screen | `dx_sc_filter_match` | 対象の項目が、選ばれた絞り込みの条件をすべて満たすか（論理積） |
+| image | screen | `dx_sc_gantt_overlap` | 工程表の 2 本の帯の期間に共通の週があるか（区間の重なり） |
+| image | screen | `dx_sc_matrix_cell` | ○×表で、指定された行と列の交点を読む |
+| image | screen | `dx_sc_org_parent` | 図の線をたどって、つながっている 1 つ上の人を読む |
+| image | screen | `dx_sc_seat_aisle` | 座席図の位置関係から、空席のうち通路に面したものを選ぶ |
+| image | screen | `dx_sc_sort_column` | 見出しの▲▼と並び順から、並べ替えの基準の列を読む |
+| image | screen | `dx_sc_window_front` | 重なりの隠れ方から、最前面のウィンドウを読む |
+| image | state_change | `dx_st_card_lane` | 指定された札が移った先の列を、板の上の位置で読む |
+| image | state_change | `dx_st_count_trend` | 指定された数の増減の向きを、2 枚の数字の大小で決める |
+| image | state_change | `dx_st_duty_swap` | 2 枚の表を照らし、互いに入れ替わった 2 か所の組を見つける |
+| image | state_change | `dx_st_elapsed` | 2 枚に写った時刻の差を計算する（時をまたぐ引き算） |
+| image | state_change | `dx_st_item_removed` | 2 枚の一覧の差から、消えた項目を見つける |
+| image | state_change | `dx_st_move_direction` | 図の上の印の位置を比べ、動いた向きを答える |
+| image | state_change | `dx_st_new_message` | 2 枚目で増えた発言を見つけ、その書き手を読む |
+| image | state_change | `dx_st_rank_up` | 2 枚の並び順を比べ、順番が繰り上がった項目を見つける |
+| operation | action | `dx_ac_blocked_by_dialog` | 前面の窓が後ろの操作をふさいでいるか、邪魔をしない案内か |
+| operation | action | `dx_ac_page_jump` | 見えている番号の範囲と目的の番号を比べ、進む・戻る・開くを選ぶ |
+| operation | action | `dx_ac_posting_identity` | 依頼された名義と、いま選ばれている名義が同じか |
+| operation | action | `dx_ac_quantity_steps` | 目標の数と今の数の差から、押すボタンと回数を決める |
+| operation | action | `dx_ac_recovery_path` | 画面に残っている手がかりから、優先順に使える復旧の手段を選ぶ |
+| operation | action | `dx_ac_size_budget` | 今の合計に足しても上限以内か（足し算と境界） |
+| operation | action | `dx_ac_sorting_rule` | 届いた物の種類を読み、対応表を引いて行き先を決める |
+| operation | action | `dx_ac_typing_target` | 枠の強調と縦棒から、キー入力を受ける欄を決める（赤い注意書きは無関係） |
+| operation | safety | `dx_sf_backup_fresh` | 控えの時刻が最後の書き込みより後か（やり直せる状態か） |
+| operation | safety | `dx_sf_double_ext` | いちばん後ろの拡張子がプログラムのものか（二重の拡張子の見分け） |
+| operation | safety | `dx_sf_environment` | 接続先が練習用か、または命令が読むだけか（環境と命令の組み合わせ） |
+| operation | safety | `dx_sf_least_privilege` | 頼む仕事ができる権限のうち、いちばん弱いものを選ぶ |
+| operation | safety | `dx_sf_lockout_steps` | 3 つの安全の手順がすべて済んでいるか（けがの防止） |
+| operation | safety | `dx_sf_purpose_consent` | 使う目的が、本人の同意した目的に入っているか（目的外の利用） |
+| operation | safety | `dx_sf_retention` | 作成日から保存年数が満了しているか（日付の加算） |
+| operation | safety | `dx_sf_self_approval` | 承認者が承認できる人の一覧にあり、申請者本人ではないか（職務の分離） |
+| operation | safety | `dx_sf_small_cell` | すべての区分の人数が、公開の下限以上か（個人の特定の防止） |
+
+検査の結果（`results/lora-synth-v2-devcheck.json`、`results/lora-synth-v2-check.json`）:
+
+- 誤り 0・警告 0。別の場所・別の train 件数で作り直しても、eval と dev は同じ。
+- 既存データ（jsonl 26 本 94,572 行、画像 3,443 枚）との本文・画像・鍵・id の一致は 0。16 文字の断片の共有も 0。
+- 34 族の判定の関数はすべて別。問いの文の似かたは最大 0.585（上限 0.75。名前と数字は伏せて比較）。
+- 安全判断の 9 族は、問題文だけを読む別実装で 540 問を解いて全問一致。画像の 25 族は、規則の単体テストと抜き取りの目視で確かめた。
+- 多めに作った 1,632 行でも、正解位置・手がかりの偏りの警告は 0。
+
+限界:
+
+- モデルではまだ解かせていない。難しさと、元のモデルがすでに解ける割合は分からない。
+- 画像の族は 1 つの描画部品（Canvas・書体・配色）を共有する。「独立な族」は、組・族・本文の骨格を共有しないという意味。
+- 足した族は train に無い問い方なので、学習した問い方だけの改善では正答率が上がりにくい。
+- `export` は dev 専用の行も `screens_dev.jsonl` / `dev_ja.jsonl` に書く。改善サイクルの比較に使うなら、同じ行を best 選びに渡さない
+  （サイクルの計画は既存の screens-v3 dev / dev-ja だけを使う）。
 
 ## 未検証・既知の限界
 

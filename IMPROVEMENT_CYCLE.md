@@ -138,7 +138,7 @@ CPU だけで回せる段階に分けたもの。予測と学習は GPU を使�
 ```sh
 W=data/improvement_cycle/ja-c1      # 作業フォルダ（新規。中身があると init は断る）
 CLI=".venv-h2o/bin/python scripts/improvement_cycle.py"
-$CLI init --work $W --dataset data/lora-synth/v1-small --expert ja [--baseline-adapter <基準の LoRA>] \
+$CLI init --work $W --dataset data/lora-synth/v2-small --expert ja [--baseline-adapter <基準の LoRA>] \
     [--set existing=heavy] [--train-arg=--steps --train-arg=300]
 $CLI status --work $W                  # 次の段階と、予測（GPU）のコマンド
 # ↓ GPU。本番学習が止まっているときにユーザーが回す（status が出すコマンド）
@@ -201,12 +201,22 @@ $CLI status   --work $W                # candidate.json / hold.json の場所。
   | operation | 60 | 118 行（0） | 36 / 11 | 11 | held（族が 20 未満） | 20 秒 |
 
   - 了承の前と後の `train --execute`（試験用の runs_root）と、元の 8bit の予測を候補として渡した evaluate は、どれも断った（2）。
+- dev を広げた `data/lora-synth/v2-small` でも、同じ模擬一巡を既定のしきい値のまま回した（予測は決定則、学習は偽の adapter。性能の測定ではない）。
+
+  | expert | データ | dev（行 / 独立な族） | 漏洩 | 学習に入った dev の行 | 判定 |
+  |---|---|---|---|---|---|
+  | image | v2-small | 144 / 28 | 0 | 0 | simulated_candidate |
+  | operation | v2-small | 138 / 28 | 0 | 0 | simulated_candidate |
+  | ja | v2-small（dev は v1-small と同じ） | 54 / 21 | 0 | 0 | simulated_candidate |
+  | image（対照） | v1-small | 42 / 11 | 0 | 0 | held（族が 20 未満） |
 
 ## 見つけたこと・未検証・既知の限界
 
-- **image と operation は、今の教材では候補まで進めない。** dev の独立な族が 11 で、`min_dev_families` 20 に届かない。
-  `--dev-pairs` を 3 から 12 に増やしても、行が増えるだけで族は 11 のまま（族の割り当て `synth_core.FAMILY_SHARE` の dev が 10% のため）。
-  進めるには、ひな形か族を増やすか、dev の割り当てを増やす。しきい値を下げるなら、証拠が弱くなることを承知で init の `--set` で決める。
+- **image と operation の dev の族不足は解消した（2026-12-18）。** v1-small では独立な族が 11 で、`min_dev_families` 20 に届かず必ず保留になった。
+  dev 専用の族を 17 ずつ足した `data/lora-synth/v2-small` では、どちらも 28 族になる。判定のしきい値は変えていない。
+  image と operation のサイクルは v2-small で init する。族の一覧と検査は `LORA_SYNTH.md` の「dev だけを広げた版」。
+- v2-small の dev は、行の約 7 割（image 102/144、operation 102/138）が train に無い問い方になる。学習した問い方だけが良くなった候補は、
+  全体の正答率の伸びが薄まり、`min_acc_gain` 0.02 に届かず保留になることがある。v1-small と v2-small の dev の点数は比べない。
 - ja の dev も族は 21 しかない。小さな改善は、本物でも保留になりやすい。
 - 同じ dev を最大 5 巡まで使う。検定の p は巡の数で補正していないので、巡を重ねるほど偶然通る見込みが上がる。
 - 出どころの記録は署名ではない。取り違え・欠け・書き換え・模擬の混入は見つけるが、記録ごと辻褄を合わせて作り直した偽造は防げない。

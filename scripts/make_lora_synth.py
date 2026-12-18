@@ -23,6 +23,10 @@
   .venv-h2o/bin/python scripts/make_lora_synth.py export --data data/lora-synth/v1-small \\
       --out data/lora-synth/v1-small-export --with-base --compat
 
+  # 6) dev だけを広げた版（train / eval / 元の dev は v1-small と同じ行。dev 専用の族を足す）と、その検査
+  .venv-h2o/bin/python scripts/make_lora_synth.py generate --out data/lora-synth/v2-small --scale 0.004 --dev-only-pairs 3
+  .venv-h2o/bin/python scripts/make_lora_synth.py devcheck --data data/lora-synth/v2-small --base data/lora-synth/v1-small
+
   # 参考: 近道の決定則の予測（モデルではない）。採点の配線の確認用
   .venv-h2o/bin/python scripts/make_lora_synth.py baseline --data data/lora-synth/v1-small --kind first --out preds-first.jsonl
 """
@@ -54,7 +58,7 @@ def cmd_generate(a):
     except ValueError as e:
         raise SystemExit(str(e))
     templates = set(a.templates.split(",")) if a.templates else None
-    plan = core.plan_pairs(domains, rows, a.eval_pairs, a.dev_pairs, templates)
+    plan = core.plan_pairs(domains, rows, a.eval_pairs, a.dev_pairs, templates, dev_only_pairs=a.dev_only_pairs)
     args = {k: v for k, v in vars(a).items() if k != "func"}
     try:
         by_split, man, moved = core.build_dataset(a.out, plan, a.seed, replace=a.replace, args=args, check=not a.no_check)
@@ -172,6 +176,18 @@ def cmd_export(a):
     print(f"→ {a.out}")
 
 
+def cmd_devcheck(a):
+    from jevdistill import synth_devonly as dv
+
+    rep = dv.devcheck(a.data, a.base, min_families=a.min_families, corpora=not a.no_corpora)
+    if a.out:
+        with open(a.out, "w", encoding="utf-8") as f:
+            json.dump(rep, f, ensure_ascii=False, indent=1)
+    print(json.dumps(rep, ensure_ascii=False, indent=1))
+    if rep["errors"]:
+        sys.exit(1)
+
+
 def cmd_baseline(a):
     from jevdistill import synth_score as sc
 
@@ -194,6 +210,8 @@ def main():
     g.add_argument("--templates", default=None, help="ひな形をしぼる（カンマ区切り）")
     g.add_argument("--eval-pairs", type=int, default=core.DEFAULT_EVAL_PAIRS, help="ひな形ごとの eval の組数（固定）")
     g.add_argument("--dev-pairs", type=int, default=core.DEFAULT_DEV_PAIRS, help="ひな形ごとの dev の組数")
+    g.add_argument("--dev-only-pairs", type=int, default=0,
+                   help="dev 専用のひな形（synth_devonly_*.py）ごとの dev の組数（既定 0 = 入れない）")
     g.add_argument("--replace", action="store_true", help="中身のある --out を <out>.old-<時刻> に退避して差し替える")
     g.add_argument("--no-check", action="store_true")
     g.set_defaults(func=cmd_generate)
@@ -206,6 +224,14 @@ def main():
     c.add_argument("--shortcut-gain", type=float, default=0.15)
     c.add_argument("--out", default=None)
     c.set_defaults(func=cmd_check)
+
+    v = sub.add_parser("devcheck", help="dev だけを広げた版の検査（元の分割との一致・既存データとの重なり・族の数）")
+    v.add_argument("--data", required=True)
+    v.add_argument("--base", default=DEFAULT_OUT, help="元の版。train / eval と元の dev がこれと同じことを確かめる")
+    v.add_argument("--min-families", type=int, default=25, help="image / operation の dev の独立な族の数の目標")
+    v.add_argument("--no-corpora", action="store_true", help="既存の教材・評価との重なりを調べない")
+    v.add_argument("--out", default=None)
+    v.set_defaults(func=cmd_devcheck)
 
     s = sub.add_parser("score", help="予測を採点する")
     s.add_argument("--data", default=DEFAULT_OUT)

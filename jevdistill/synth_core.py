@@ -69,15 +69,19 @@ class Template:
         tags     : 任意。評価の区分
     truth(facts, shared) -> noul は bool（pos の問いへの答え）、choice は 正解の key
     render: text は (facts, shared) -> state の文字列、image は (scene_seed, fonts, facts, shared) -> [Canvas, ...]
+    dev_only: dev だけに使うひな形（synth_devonly_*.py）。族は全部 dev に入り、train / eval / 類題では作れない。
+    note: 何を見てどう判定するかの 1 行（manifest に残す）
     """
 
-    def __init__(self, name, domain, kind, qtype, families, pair, truth, render, eps=DEFAULT_EPS, state=None):
+    def __init__(self, name, domain, kind, qtype, families, pair, truth, render, eps=DEFAULT_EPS, state=None,
+                 dev_only=False, note=""):
         assert domain in DOMAINS and kind in ("text", "image") and qtype in ("noul", "choice")
         self.name, self.domain, self.kind, self.qtype = name, domain, kind, qtype
         self.families = [tuple(str(x) for x in f) for f in families]
         if len(set(self.families)) != len(self.families):
             raise ValueError(f"{name}: 族の枠が重複している")
-        if len(self.families) < 5:
+        self.dev_only, self.note = bool(dev_only), note
+        if len(self.families) < 5 and not self.dev_only:
             raise ValueError(f"{name}: 族が少なすぎる（eval / dev / train に分けられない）")
         self.pair, self.truth, self.render, self.eps = pair, truth, render, eps
         self.state = state  # image のときの state 文字列を作る関数 (shared) -> str
@@ -95,14 +99,15 @@ def register(t: Template):
 
 def load_templates(domains=DOMAINS):
     """必要な分野のひな形を読み込む。画像の分野だけ Pillow を要する。"""
-    from . import synth_text  # noqa: F401
+    from . import synth_devonly_text, synth_text  # noqa: F401
     if set(domains) & IMAGE_DOMAINS:
-        from . import synth_screens  # noqa: F401
+        from . import synth_devonly_screens, synth_screens  # noqa: F401
     return {k: t for k, t in TEMPLATES.items() if t.domain in domains}
 
 
-def templates_of(domain):
-    return sorted(k for k, t in TEMPLATES.items() if t.domain == domain)
+def templates_of(domain, dev_only=False):
+    """分野のひな形。既定は train / dev / eval に分けるものだけ。dev_only=True で dev 専用のものだけ。"""
+    return sorted(k for k, t in TEMPLATES.items() if t.domain == domain and t.dev_only == dev_only)
 
 
 # ---------------------------------------------------------------- 乱数と族
@@ -137,6 +142,8 @@ def _h(s: str) -> str:
 def family_split(t: Template) -> dict:
     """{split: [族の枠]}。族の鍵のハッシュ順に並べ、先頭から eval・dev を取る（どのひな形も各分割に 1 族以上）。"""
     fams = sorted(t.families, key=lambda f: _h(VERSION + "/" + t.family_id(f)))
+    if t.dev_only:
+        return {"eval": [], "dev": fams, "train": []}
     n = len(fams)
     ne = max(1, round(n * FAMILY_SHARE["eval"]))
     nd = max(1, round(n * FAMILY_SHARE["dev"]))
@@ -216,9 +223,13 @@ class PairBuilder:
     """1 つのひな形・1 つの分割の組を作る。choice の正解位置は組ごとに順に回して偏りを消す。"""
 
     def __init__(self, t: Template, split, seed, out_root, published_root, fonts_for=None):
+        if t.dev_only and split != "dev":
+            raise ValueError(f"{t.name} は dev 専用（{split} では作らない）")
         self.t, self.split, self.seed = t, split, seed
         self.out_root, self.published_root = out_root, published_root
         self.pos_counter = Counter()
+        if t.dev_only:  # 族ごとの組が少ないので、正解位置の回し始めをひな形ごとにずらす
+            self.pos_counter.update({n: int(_h("pos/" + t.name)[:8], 16) % n for n in range(2, 9)})
         self.fonts_for = fonts_for
 
     def build(self, rng, fam, pair_id, index, force=None, fonts=None):
@@ -441,10 +452,14 @@ def parse_counts(s):
     return out
 
 
-def plan_pairs(domains, train_rows: dict, eval_pairs, dev_pairs, templates=None):
-    """{split: {template: 組数}}。train は分野の行数をひな形に均等に割る（端数は名前順の先頭から）。"""
+def plan_pairs(domains, train_rows: dict, eval_pairs, dev_pairs, templates=None, dev_only_pairs=0):
+    """{split: {template: 組数}}。train は分野の行数をひな形に均等に割る（端数は名前順の先頭から）。
+    dev_only_pairs: dev 専用のひな形ごとの dev の組数（0 で入れない）。既存のひな形の組数と中身には影響しない。"""
     plan = {s: {} for s in SPLIT_ORDER}
     for d in domains:
+        for n in templates_of(d, dev_only=True) if dev_only_pairs > 0 else ():
+            if not templates or n in templates:
+                plan["dev"][n] = dev_only_pairs
         names = templates_of(d)
         if templates:
             names = [n for n in names if n in templates]
@@ -468,7 +483,7 @@ def code_sha() -> str:
     """生成に使うコード（このファイル・ひな形・共通レンダラー）の指紋。eval の固定の確認に使う。"""
     h = hashlib.sha256()
     for p in ("jevdistill/synth_core.py", "jevdistill/synth_text.py", "jevdistill/synth_screens.py",
-              "scripts/make_screen_pairs.py"):
+              "jevdistill/synth_devonly_text.py", "jevdistill/synth_devonly_screens.py", "scripts/make_screen_pairs.py"):
         fp = os.path.join(ROOT, p)
         if os.path.exists(fp):
             h.update(p.encode())
@@ -540,6 +555,10 @@ def build_manifest(stage, by_split, plan, seed, args=None, out_root=None):
         "images": {s: sum(len(set(r.get("images") or ())) for r in v) for s, v in by_split.items()},
         "args": args or {},
     }
+    extra = {n: TEMPLATES[n].note for n in sorted({r["template"] for r in by_split.get("dev", [])})
+             if n in TEMPLATES and TEMPLATES[n].dev_only}
+    if extra:
+        man["dev_only"] = {"templates": extra, "rows": sum(r["template"] in extra for r in by_split["dev"])}
     # eval の固定: 行の中身（画像は出力先からの相対パス）と画像のバイト列。置き場所には左右されない
     man["eval_lock"] = {"code_sha256": man["code_sha256"], "seed": seed, "plan": plan["eval"],
                         "rows_sha256": rows_digest(by_split["eval"], out_root or stage),
@@ -628,6 +647,8 @@ def check_rows(by_split, image_root=None, published_root=None, shortcut_gain=0.1
                 continue
             if r.get("split") != split:
                 errors.append(f"{rid}: split の欄 {r.get('split')} が置き場所 {split} と違う")
+            if t.dev_only and split != "dev":
+                errors.append(f"{rid}: dev 専用のひな形が {split} にある")
             g = r.get("gold")
             if not isinstance(g, list) or sorted(g) != [0.0] * (len(g) - 1) + [1.0]:
                 errors.append(f"{rid}: gold が one-hot でない {g}")
