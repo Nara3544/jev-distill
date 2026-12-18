@@ -48,6 +48,7 @@ DOMAIN_JA = {"business": "業務判断", "numeric": "数値", "safety": "安全"
 CODE_FILES = ("jevdistill/independent_bench.py", "jevdistill/independent_bench_text.py",
               "jevdistill/independent_bench_draw.py")
 OVERCONF = 0.8
+DHASH_NEAR = 12
 
 REGISTRY: dict = {}
 
@@ -87,6 +88,10 @@ class Tmpl:
 
     def cues(self, f):
         return {}
+
+    def core(self, f):
+        """組を区別する中身。これが同じ組を 2 つ作らない（名前だけ違う焼き直しを防ぐ）。None なら本文の一致だけを見る。"""
+        return None
 
 
 def register(cls):
@@ -139,6 +144,11 @@ def norm(s) -> str:
     return _KEEP.sub("", str(s or "")).replace("_", "").lower()
 
 
+def image_key(name, f) -> str:
+    """画像の中身の鍵。問いの向き（polarity）と内部の値は除く。"""
+    return name + "|" + canon({k: v for k, v in f.items() if not k.startswith("_") and k not in ("polarity", "pivot")})
+
+
 def text_of(row) -> tuple:
     """(state, question, 選択肢の説明の並び)。画像の行は q から。"""
     if "q" in row:
@@ -180,11 +190,18 @@ def build_rows(t: Tmpl, seed, img_dir=None, published_img_dir=None, used=None):
             if ta == tb:
                 continue
             if t.kind == "text":
-                keys = [norm(t.render(f)[0]) + "|" + norm(t.render(f)[1]) for f in (fa, fb)]
+                # 問いの向き（polarity）だけを裏返した組も重複とみなすので、問いは鍵に入れない
+                keys = [norm(t.render(f)[0]) for f in (fa, fb)]
             else:
-                keys = [norm(canon({kk: vv for kk, vv in f.items() if not kk.startswith("_")})) for f in (fa, fb)]
+                keys = [image_key(t.name, f) for f in (fa, fb)]
             if keys[0] == keys[1] or keys[0] in used or keys[1] in used:
                 continue
+            core = t.core(fa)
+            if core is not None:
+                ck = "core|" + t.name + "|" + canon(core)
+                if ck in used:
+                    continue
+                used.add(ck)
             used.update(keys)
             break
         else:
@@ -359,10 +376,18 @@ def build_manifest(rows, seed):
         man["pillow"] = PIL.__version__
     except Exception:  # noqa: BLE001
         man["pillow"] = None
+    man["fonts_sha256"] = _font_shas() if imgs else {}
     man["rows_digest"] = sha256_bytes(canon(man["row_sha256"]).encode())
     man["images_digest"] = sha256_bytes(canon(man["image_sha256"]).encode())
     man["digest"] = sha256_bytes((man["rows_digest"] + man["images_digest"]).encode())
     return man
+
+
+def _font_shas():
+    """描画に使った書体の sha256（OS の更新で書体が変わると描き直しが一致しなくなるため、原因を追えるように残す）。"""
+    from .independent_bench_draw import FONT_DIR, FONTSETS
+
+    return {f: file_sha256(os.path.join(FONT_DIR, f)) for f in sorted({x for fs in FONTSETS.values() for x in fs})}
 
 
 def load_bench(bench_dir=DEFAULT_OUT):
@@ -398,6 +423,18 @@ def verify_manifest(bench_dir, rows=None, man=None, expect_digest=None):
         for f, s in zip(r.get("image_files") or (), r.get("image_sha256") or ()):
             if (man.get("image_sha256") or {}).get(f) != s:
                 errs.append(f"{r['id']}: 画像 {f} の sha256 が manifest と違う")
+    # 行のダイジェストは画像のパス（images）を含まないので、パスの先が同じ画像かを別に確かめる
+    for r in rows:
+        for p, s in zip(r.get("images") or (), r.get("image_sha256") or ()):
+            fp = p if os.path.isabs(p) else os.path.join(ROOT, p)
+            if not os.path.exists(fp) or file_sha256(fp) != s:
+                errs.append(f"{r['id']}: images のパス {p} の画像が manifest と違うか無い")
+        if len(r.get("images") or ()) != len(r.get("image_sha256") or ()):
+            errs.append(f"{r['id']}: images と image_sha256 の数が違う")
+    img_dir = os.path.join(bench_dir, "img")
+    extra = {f"img/{x}" for x in (os.listdir(img_dir) if os.path.isdir(img_dir) else ())} - set(man.get("image_sha256") or {})
+    if extra:
+        errs.append(f"manifest に無い画像がある: {sorted(extra)[:5]}")
     d = sha256_bytes(canon(rs).encode())
     if d != man.get("rows_digest"):
         errs.append("rows_digest が合わない")
@@ -493,8 +530,13 @@ def check_rows(rows, bench_dir=None, rerender_images=False):
                 warns.append(f"{pid}: 組の本文の差が大きい（{ratio:.2f}）")
     # 重複
     seen_text, seen_img = {}, {}
+    seen_body = {}
     for r in rows:
         s, q, o = text_of(r)
+        body = norm(s) if r["kind"] == "text" else image_key(r["template"], r["facts"])
+        if body in seen_body:
+            errs.append(f"{r['id']}: 本文（画像は中身）が {seen_body[body]} と同じ（問いの向きだけ違う重複も含む）")
+        seen_body.setdefault(body, r["id"])
         key = norm(s) + "|" + norm(q) + "|" + norm("".join(o))
         if r["kind"] == "text":
             if key in seen_text:
@@ -637,6 +679,19 @@ def bias_report(rows, gain=0.10, min_n=40):
                         for r in rs) / len(rs), 4)}
     out["never_correct_options"] = dead
     out["lexical_probe"] = lexical_probe(rows)
+    for tn, v in out["lexical_probe"].items():
+        if max(v["acc"], v["content_acc"]) > 0.75:
+            out["warnings"].append(f"{tn}: 表層の語だけで当たりやすい {v}")
+    out["giveaway_gram"] = giveaway_grams(rows)
+    for tn, v in out["giveaway_gram"].items():
+        if v["pairs"] >= 10 and v["rate"] > 0.6:
+            out["warnings"].append(f"{tn}: 語「{v['gram']}」の有無だけで {v['hit']}/{v['pairs']} 組が解ける")
+    maj = {}
+    for r in rows:
+        if r["type"] == "choice" and r.get("order"):
+            maj.setdefault(r["template"], Counter())[r["order"][r["gold"].index(1.0)]] += 1
+    out["choice_majority_answer"] = {k: {"answer": v.most_common(1)[0][0], "acc": round(v.most_common(1)[0][1] / sum(v.values()), 4)}
+                                     for k, v in sorted(maj.items())}
     return out
 
 
@@ -725,6 +780,42 @@ def lexical_probe(rows, folds=5):
         if r["type"] == "noul" and r["kind"] == "text":
             by_t[r["template"]].append(r)
     for tn, rs in sorted(by_t.items()):
+        out[tn] = {"n": len(rs), "acc": _nb_cv(rs, lambda r: int(r["gold"][0] == 1.0), folds),
+                   "content_acc": _nb_cv(rs, _content_label, folds)}
+    return out
+
+
+def _content_label(r):
+    """問いの向きを戻した中身の真偽。向きが混ざると見えない「語だけで分かる」近道を見つけるため。"""
+    return int((r["gold"][0] == 1.0) == (r["facts"].get("polarity", "pos") == "pos"))
+
+
+def giveaway_grams(rows):
+    """文字のひな形ごとに、組の片側だけに決まった向きで出る 2〜4 文字の語のうち、最も多くの組を解けるもの。
+
+    noul は中身の真偽、choice は組の役（a/b）で向きをそろえる。規則そのものに当たる語（例: 未承認）もここに出る。"""
+    by_t = defaultdict(lambda: defaultdict(dict))
+    for r in rows:
+        if r["kind"] == "text":
+            side = _content_label(r) if r["type"] == "noul" else int(r["pair_role"] == "a")
+            by_t[r["template"]][r["pair_id"]][side] = r["state"]
+    out = {}
+    for tn, ps in sorted(by_t.items()):
+        c = Counter()
+        full = [p for p in ps.values() if len(p) == 2]
+        for p in full:
+            g = [{p[i][j:j + n] for n in (2, 3, 4) for j in range(len(p[i]) - n + 1)} for i in (0, 1)]
+            c.update(g[1] - g[0])
+            c.subtract(g[0] - g[1])
+        if c:
+            gram, m = max(c.items(), key=lambda kv: (abs(kv[1]), kv[0]))
+            out[tn] = {"gram": gram, "hit": abs(m), "pairs": len(full), "rate": round(abs(m) / len(full), 4)}
+    return out
+
+
+def _nb_cv(rs, label, folds):
+    """文字 2-gram の素朴ベイズの、組単位の交差検証の正答率。"""
+    if rs:
         pids = sorted({r["pair_id"] for r in rs})
         fold = {p: i % folds for i, p in enumerate(pids)}
         hit = 0
@@ -736,7 +827,7 @@ def lexical_probe(rows, folds=5):
             cnt = {0: Counter(), 1: Counter()}
             prior = Counter()
             for r in tr:
-                y = int(r["gold"][0] == 1.0)
+                y = label(r)
                 prior[y] += 1
                 cnt[y].update(_grams(r))
             vocab = set(cnt[0]) | set(cnt[1])
@@ -749,9 +840,9 @@ def lexical_probe(rows, folds=5):
                         s += math.log((cnt[y][g] + 1) / (tot[y] + len(vocab) + 1))
                     sc[y] = s
                 pred = 1 if sc[1] > sc[0] else 0
-                hit += int(pred == int(r["gold"][0] == 1.0))
-        out[tn] = {"n": len(rs), "acc": round(hit / len(rs), 4)}
-    return out
+                hit += int(pred == label(r))
+        return round(hit / len(rs), 4)
+    return None
 
 
 def _grams(r):
@@ -780,7 +871,7 @@ SHINGLE = 16
 
 def existing_index(root=ROOT, images=True, log=None):
     """既存データの鍵: 状況＋問いの正規化文字列、長さ SHINGLE の断片（日本語を含む行だけ）、画像の sha256。"""
-    idx = {"nk": set(), "sh": Counter(), "img": set(), "ids": set(), "files": [], "rows": 0, "image_files": 0}
+    idx = {"nk": set(), "sh": Counter(), "img": set(), "dh": {}, "ids": set(), "files": [], "rows": 0, "image_files": 0}
     for path in _iter_existing(root):
         if path.endswith(".jsonl"):
             idx["files"].append(os.path.relpath(path, root))
@@ -805,14 +896,47 @@ def existing_index(root=ROOT, images=True, log=None):
                     idx["sh"].update({t[i:i + SHINGLE] for i in range(0, max(0, len(t) - SHINGLE + 1))})
         elif images and path.endswith(".png"):
             idx["img"].add(file_sha256(path))
+            try:
+                idx["dh"][os.path.relpath(path, root)] = dhash(path)
+            except Exception:  # noqa: BLE001
+                pass
             idx["image_files"] += 1
     if log:
         log(f"  既存: jsonl {len(idx['files'])} 本 {idx['rows']} 行、画像 {idx['image_files']} 枚")
     return idx
 
 
-def overlap_existing(rows, idx, boiler=3):
-    """ベンチの行と既存データの重なり。exact は誤り、断片の共有は割合を報告（定型の断片は boiler 回以上出るものを除く）。"""
+def dhash(path, n=16):
+    """見た目の近さを測る 256 ビットの差分ハッシュ（縮小した濃淡の、隣どうしの大小）。"""
+    from PIL import Image
+
+    with Image.open(path) as im:
+        px = im.convert("L").resize((n + 1, n), Image.BILINEAR).tobytes()
+    v = 0
+    for y in range(n):
+        for x in range(n):
+            v = v << 1 | (px[y * (n + 1) + x] > px[y * (n + 1) + x + 1])
+    return v
+
+
+def near_images(rows, bench_dir, dh, limit=DHASH_NEAR):
+    """既存の画像とよく似た画像（差分ハッシュの距離が limit 以下）と、最も近い距離。"""
+    best, near = None, []
+    for r in rows:
+        for f in r.get("image_files") or ():
+            h = dhash(os.path.join(bench_dir, f))
+            if not dh:
+                continue
+            d, p = min(((h ^ v).bit_count(), p) for p, v in dh.items())
+            if best is None or d < best[0]:
+                best = (d, f, p)
+            if d <= limit:
+                near.append([f, p, d])
+    return {"near_limit": limit, "closest": best, "near": near}
+
+
+def overlap_existing(rows, idx):
+    """ベンチの行と既存データの重なり。本文・画像・id の完全一致は誤り、長い断片の共有は割合を報告する。"""
     exact, img, ids, frac = [], [], [], []
     for r in rows:
         s, q, _ = text_of(r)
@@ -923,6 +1047,9 @@ def full_check(bench_dir, existing=True, rerender=False, compat=True, regen=Fals
         rep["existing_sources"] = idx["files"]
         rep["existing_overlap"] = overlap_existing(rows, idx)
         ov = rep["existing_overlap"]
+        ov["images"] = near_images(rows, bench_dir, idx["dh"])
+        if ov["images"]["near"]:
+            rep["warnings"].append(f"既存の画像と見た目がよく似た画像: {len(ov['images']['near'])}")
         if ov["exact_text"] or ov["same_image"] or ov["same_id"]:
             rep["n_errors"] += len(ov["exact_text"]) + len(ov["same_image"]) + len(ov["same_id"])
             rep["errors"].append(f"既存データとの重なり: 文字 {len(ov['exact_text'])}、画像 {len(ov['same_image'])}、"

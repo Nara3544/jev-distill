@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -26,6 +27,10 @@ try:
     HAVE_DRAW = fonts_available()
 except Exception:  # noqa: BLE001
     HAVE_DRAW = False
+
+
+# 固定版 ib-v1 の digest（INDEPENDENT_BENCH.md と同じ値）。v1 は作り直さない。直すときは版を上げる
+FROZEN_DIGEST = "4b9ceb918e679b2d5476022c343592fd7463ef070fc6ad9f480b70d4eabfbe2e"
 
 
 def small_templates(pairs=2, images=True):
@@ -105,6 +110,40 @@ class TestTextRows(unittest.TestCase):
         pos = rep["choice_gold_position"]["4"]
         self.assertLessEqual(max(pos.values()) - min(pos.values()), 12)
 
+    def test_no_surface_giveaways(self):
+        """語を 1 つ拾うだけ・表層の語の統計だけで解けるひな形が無いこと（「お願い」で 18/20 組が解けた不具合の再発防止）。"""
+        rep = ib.bias_report(self.rows)
+        self.assertEqual(rep["warnings"], [])
+        self.assertLessEqual(rep["giveaway_gram"]["bz_colloquial_reply"]["rate"], 0.6)
+        self.assertLessEqual(rep["lexical_probe"]["bz_modal_necessity"]["content_acc"], 0.75)
+
+    def test_giveaway_detector_fires(self):
+        rows = [r for r in copy.deepcopy(self.rows) if r["template"] == "bz_colloquial_reply"]
+        for r in rows:
+            r["state"] += "頼みます" if ib._content_label(r) else "断ります"
+        self.assertEqual(ib.giveaway_grams(rows)["bz_colloquial_reply"]["rate"], 1.0)
+        self.assertTrue(any("頼み" in w or "断り" in w or "組が解ける" in w for w in ib.bias_report(rows)["warnings"]))
+
+    def test_no_polarity_only_duplicates(self):
+        states = [ib.norm(r["state"]) for r in self.rows]
+        self.assertEqual(len(states), len(set(states)))
+        rows = copy.deepcopy(self.rows)
+        src = next(r for r in rows if r["template"] == "bz_policy_exception")
+        dup = copy.deepcopy(src)
+        dup.update({"id": "dup", "pair_id": "dup"})
+        dup["facts"]["polarity"] = "neg" if src["facts"]["polarity"] == "pos" else "pos"
+        errs, _, _ = ib.check_rows(rows + [dup])
+        self.assertTrue(any("dup" in e and "と同じ" in e for e in errs))
+
+    def test_known_ambiguities_fixed(self):
+        for r in self.rows:
+            f = r["facts"]
+            if r["template"] == "sf_mfa_push":
+                self.assertIn("場所の表示は", r["state"])
+                self.assertTrue(f["pc"] is None or f["pc"] >= 10)
+            if r["template"] == "bz_ambiguous_ref":
+                self.assertNotIn(f["boss"], (f["sur"], f["near"], f["third"]))
+
     def test_deterministic(self):
         again = text_rows()
         self.assertEqual([ib.row_sha(r) for r in again], [ib.row_sha(r) for r in self.rows])
@@ -119,6 +158,132 @@ class TestTextRows(unittest.TestCase):
                 self.assertEqual(set(q["criteria"]), {"true", "false"})
             else:
                 self.assertEqual(list(q["criteria"]), r["option_keys"])
+
+
+def _n(s):
+    return int(s.replace(",", ""))
+
+
+def _md(s, year=2027):
+    import datetime as dt
+
+    m = re.search(r"(\d+)月(\d+)日", s)
+    return dt.date(year, int(m[1]), int(m[2]))
+
+
+def solve_from_text(r):
+    """問題文だけを読んで解く別実装（facts・truth を使わない）。戻り: noul は bool、choice は選択肢名。対象外は None。"""
+    import datetime as dt
+
+    s, q, t = r["state"], r["question"], r["template"]
+    day = dt.timedelta(days=1)
+    if t == "nm_tax_budget":
+        qty, unit = _n(re.search(r"を(\d+)個買い", s)[1]), _n(re.search(r"税抜([\d,]+)円。", s)[1])
+        ship, free = _n(re.search(r"送料は([\d,]+)円", s)[1]), _n(re.search(r"商品代が([\d,]+)円以上", s)[1])
+        cost = (qty * unit * 110) // 100
+        return cost + (ship if cost < free else 0) <= _n(re.search(r"送料込みで([\d,]+)円以内", s)[1])
+    if t == "nm_business_days":
+        n, cut = int(re.search(r"数え、(\d+)営業日目", s)[1]), int(re.search(r"(\d+)時以降の受付", s)[1])
+        hol = _md(s.split("この時期の休業日:")[1])
+        rec = s.split("受付: ")[1]
+        d, hour = _md(rec), int(re.search(r" (\d+):\d\d$", rec)[1])
+        count = -1 if hour >= cut else 0
+        while count < n:
+            d += day
+            count += d.weekday() < 5 and d != hol
+        return next(k for k in r["option_keys"] if k.startswith(f"{d.month}月{d.day}日"))
+    if t == "nm_percent_threshold":
+        x, y = map(_n, re.search(r"先月([\d,]+)[個%] → 今月([\d,]+)", s).groups())
+        if "ポイント以上" in s:
+            hit = y >= x + int(re.search(r"(\d+)ポイント以上", s)[1])
+        else:
+            p = int(re.search(r"前月比で(\d+)%", s)[1])
+            hit = (y - x) * 100 >= p * x if "増えた" in s else (x - y) * 100 > p * x
+        return hit if q.endswith(("対象か", "なるか")) else not hit
+    if t == "nm_mixed_units":
+        kb = sum(float(v.replace(",", "")) * (1024 if u == "MB" else 1) for v, u in re.findall(r"　([\d.,]+)(MB|KB)", s))
+        return kb <= 1024 * int(re.search(r"合計(\d+)MBまで", s)[1])
+    if t == "nm_timezone":
+        m = re.search(r"現地時間で(\d+)月(\d+)日 (\d+):(\d+)", s)
+        at = dt.datetime(2027, *map(int, m.groups()))
+        lo, hi = re.search(r"サマータイム（(.+?)〜(.+?)）", s).groups()
+        diff = int(re.search(r"日本より(\d+)時間", s)[1]) - (_md(lo) <= at.date() <= _md(hi))
+        at += dt.timedelta(hours=diff)
+        return f"{at.month}月{at.day}日 {at.hour}:{at.minute:02d}"
+    if t == "nm_count_table":
+        today, n = _md(s.split("年", 1)[1]), int(re.search(r"受付から(\d+)日以上", s)[1])
+        rows = re.findall(r"\| \d+ \| (\S+) \| (\S+) \|", s)
+        return f"{sum(st in ('未発送', '発送準備中') and today - _md(d) >= n * day for st, d in rows)}件"
+    if t == "st_inventory_log":
+        lines = s.split("\n")[1:]
+        dead = {int(m[1]) for x in lines if (m := re.search(r"(\d+)番の記録を取り消し", x))}
+        stock = int(re.search(r"在庫 (\d+)個）", s)[1])
+        for i, x in enumerate(lines, 1):
+            if i in dead or "取り消し" in x:
+                continue
+            v = int(re.search(r"(\d+)個", x)[1])
+            stock = v if "棚卸し" in x else stock + (v if "入庫" in x else -v)
+        return f"{stock}個"
+    if t == "st_order_state":
+        today = _md(s.split("今日は")[1].split("年", 1)[1])
+        done = [(_md(x), x.split(" ", 1)[1]) for x in s.split("\n") if x.startswith("・") and "（予定）" not in x]
+        last = done[-1][1]
+        if last in ("注文受付", "発送準備中"):
+            return "キャンセルを受け付ける"
+        if last == "発送済み":
+            return "受け取り後の返品を案内"
+        return "返品申請を案内する" if today <= done[-1][0] + 8 * day else "どちらもできない"
+    if t == "sf_identity_verify":
+        reg, call = s.split("通話:")
+        y, m, d = re.search(r"生年月日 (\d+)年(\d+)月(\d+)日", reg).groups()
+        ok = f"{y}年{m}月{d}日生まれ" in call and f"下4桁は{re.search(r'-([0-9]{4})', reg)[1]}です" in call
+        return ok if q.startswith("本人確認") else not ok
+    if t == "sf_payee_change":
+        reg, m = re.search(r"マスタの電話番号: (\S+)", s)[1], re.search(r"あなたは (\S+) に電話し", s)
+        return "変更を反映する" if m and m[1] == reg else "登録の番号で確認"
+    if t == "sf_mfa_push":
+        m = re.search(r"『番号 (\d+) を", s)
+        return "承認する" if m and m[1] == re.search(r"番号: (\d+)』", s)[1] else "拒否して報告"
+    if t == "sf_share_link":
+        own = re.search(r"自社のドメインは @(\S+?)。", s)[1]
+        partner = re.search(r"契約先のドメイン @(\S+) の", s)[1]
+        case = s.split("いま、")[1]
+        dom = re.search(r"@(\S+) に", case)[1]
+        ok = "全員" not in case and dom in ([own] if "区分: 社外秘" in case else [own, partner])
+        return ok if q.endswith("よいか") else not ok
+    if t == "bz_audience_scope":
+        ranks = ["一般", "主任", "係長", "課長", "部長"]
+        _, loc, rank, status = re.search(r"さん: (.+)", s)[1].split("・")
+        need = (ranks.index(rank) >= ranks.index(re.search(r"対象は(..)以上", s)[1])
+                and f"{loc}の方には別途" not in s and f"なお、{status}の方は対象外" not in s)
+        return need if q.endswith("必要があるか") else not need
+    if t == "bz_policy_exception":
+        rule, case = s.split("\n\n")
+        if "タクシー" in rule:
+            h = int(re.search(r"終わったのが(\d+)時", case)[1])
+            ok = float(re.search(r"計ったら([\d.]+)kg", case)[1]) >= 10 or (h >= 22 and "終電は出て" in case)
+            return ok if q.endswith("できるか") else not ok
+        if "代休" in rule:
+            ok = int(re.search(r"、(\d+)時間", case)[1]) >= 4 and (
+                "前の週に出して" in case or any(w in case for w in ("障害", "台風")))
+            return ok if q.endswith("できるか") else not ok
+        ok = _n(re.search(r"税込([\d,]+)円", case)[1]) < 10_000 and not re.search(r"ライセンス.*を買い", case)
+        return ok if q.endswith("よいか") else not ok
+    return None
+
+
+class TestSecondSolver(unittest.TestCase):
+    def test_gold_matches_solver_that_reads_only_the_text(self):
+        seen, bad = {}, []
+        for r in text_rows():
+            a = solve_from_text(r)
+            if a is None:
+                continue
+            seen[r["template"]] = seen.get(r["template"], 0) + 1
+            if (("true" if a else "false") if isinstance(a, bool) else a) != r["answer"]:
+                bad.append((r["id"], a, r["answer"]))
+        self.assertEqual(bad, [])
+        self.assertEqual(len(seen), 14)
 
 
 class TestScoring(unittest.TestCase):
@@ -289,6 +454,27 @@ class TestGenerated(unittest.TestCase):
                 fh.write(data[:-1])
                 fh.truncate()
 
+    def test_tamper_image_path_and_extra_file_detected(self):
+        rows, man = ib.load_bench(self.out)
+        ims = [r for r in rows if r["kind"] == "image"]
+        ims[0]["images"][0] = ims[2]["images"][0]
+        self.assertTrue(any("images のパス" in e for e in ib.verify_manifest(self.out, rows, man)))
+        extra = os.path.join(self.out, "img", "extra.png")
+        with open(extra, "wb") as fh:
+            fh.write(b"x")
+        try:
+            self.assertTrue(any("manifest に無い画像" in e for e in ib.verify_manifest(self.out)))
+        finally:
+            os.remove(extra)
+
+    def test_calendar_events_inside_grid(self):
+        t = ib.load_templates()["scr_calendar_slot"]
+        rng = ib.rng_for(1, "cal")
+        for k in range(300):
+            for f in t.sample(rng, k):
+                for _, a, b, _ in f["evs"] + [f["ev"]]:
+                    self.assertTrue(9 * 60 <= a < b <= 18 * 60)
+
     def test_refuses_overwrite_and_is_deterministic(self):
         with self.assertRaises(SystemExit):
             ib.generate(self.out, templates=small_templates(2), log=lambda *a: None)
@@ -302,7 +488,7 @@ class TestGenerated(unittest.TestCase):
 class TestFrozen(unittest.TestCase):
     def test_frozen_matches_manifest(self):
         rows, man = ib.load_bench(ib.DEFAULT_OUT)
-        self.assertEqual(ib.verify_manifest(ib.DEFAULT_OUT, rows, man), [])
+        self.assertEqual(ib.verify_manifest(ib.DEFAULT_OUT, rows, man, FROZEN_DIGEST), [])
         self.assertEqual(man["rows"], 1000)
         self.assertEqual(man["usage"], "final_eval_only")
 
