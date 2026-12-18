@@ -8,8 +8,10 @@ CPU だけで回せる段階に分けたもの。予測と学習は GPU を使�
 | ファイル | 役割 |
 |---|---|
 | `jevdistill/improvement_cycle.py` | 本体（段階・照合・監査記録・比較・候補 JSON）。mlx / torch を import しない |
+| `jevdistill/pred_provenance.py` | 予測の出どころの記録（`<予測>.prov.json`）の作成と照合 |
+| `scripts/predict_lora_synth.py` | 予測（GPU）。予測と出どころの記録を書く。サイクルはコマンドを出すだけ |
 | `scripts/improvement_cycle.py` | CLI（init / status / verify / analyze / remedial / plan / approve / train / register / evaluate / redo / clear-halt） |
-| `tests/test_improvement_cycle.py` | CPU の模擬一巡テスト（決定則の予測と偽の学習。一時フォルダにだけ書く） |
+| `tests/test_improvement_cycle.py` | CPU の模擬一巡テスト（決定則の予測・偽の学習・ルーターの受け取り。一時フォルダにだけ書く） |
 
 ## expert と分野（init の `--domains` で上書きできる）
 
@@ -31,7 +33,7 @@ CPU だけで回せる段階に分けたもの。予測と学習は GPU を使�
    - 弱点が 0 件なら、その巡は `no_weakness` で終わる。
 2. **remedial**（CPU）: 弱点の train 行から類題を作る（`make_remedial_balanced`）。
    規則は `synth_score.make_remedial` と同じ（同じひな形・族・構造で、名前・数字・背景が新しい対照ペア）。
-   違いは 2 つ。ひな形ごとに PairBuilder を 1 つにして choice の正解位置を組ごとに回すことと、前の巡の類題とも内容が重ならないこと。
+   違いは、choice の正解位置をひな形ごとに順に回すこと（`make_remedial` は偏りが最小になる位置を選ぶ）と、乱数の名前空間。
    - 品質監査: ルールから正解を計算し直す・族の分離・対照ペア・偏り（`core.check_rows`）、split=train、`label_source=rule`、
      生成時の `target` が null、expert の分野であること、元の行がこの巡の弱点の一覧にあること、画像があること、choice の正解位置の偏り。
    - 漏洩検査: 次と、id・族の鍵・内容の鍵・本文の骨格・画像の sha256 が 1 つも重ならないこと。
@@ -58,26 +60,67 @@ CPU だけで回せる段階に分けたもの。予測と学習は GPU を使�
    - 終了コードが 0 でなければ止める。同じ了承では学習し直さない（`redo --stage approve` で了承を取り直す）。
    - 終わると **register** する。`plan.sh` を手で回した場合も register で登録する。
    - register の照合: 計画どおりの場所にあるか、了承より後に作られたか、`adapter_config.json` の run_config（name・model・train・screens・
-     licenses・dev・holdout・sources・seed）と base_model_dir が計画と一致するか。そのうえで `adapters.safetensors` の sha256 を記録する。
+     licenses・dev・holdout・sources・seed）と base_model_dir が計画と一致するか、ルーターの検査（`expert_router.check_adapter`:
+     LoRA の設定・safetensors の見出し・基盤の版）を通るか。そのうえで `adapters.safetensors` と `adapter_config.json` の
+     sha256 を記録する。
 6. **evaluate**（CPU）: 候補（と基準）で作った **expert の dev の予測**を受け取り、基準と比べる。
-   - eval の id が入っていたら止める。dev 以外の id や予測の欠けがあっても止める。
-   - adapter が登録のときと違う場合と、候補の予測が adapter より古い場合も止める。
+   - 予測は出どころの記録と照合してから使う（下の「予測の出どころの照合」）。登録した adapter が変わっていたら止める。
    - 比べるもの: 正答率、ペア正答率、確率（NLL・Brier・ECE・正解の確率の平均）、分野・ひな形・タグごとの正答率、
-     正解→誤答に反転した行、両方正解から崩れたペア、McNemar の正確検定の p 値。
-   - 合格条件（既定。init の `--set` で変えられる）:
+     正解→誤答に反転した行、両方正解から崩れたペア、独立な族ごとの正答数の差。
+   - 判定は 3 つ。しきい値は init の `--set` で変えられる。
+
+     **rejected**（1 つでも当たれば不合格）
 
      | 条件 | 既定 |
      |---|---|
-     | 正答率の向上 | 0 より大きく、`min_acc_gain` 0.01 以上 |
+     | 正答率が上がっていない | 差が 0 以下 |
      | ペア正答率の低下 | `pair_tol` 0（下がらない） |
      | NLL / Brier / ECE の悪化 | 0.02 / 0.01 / 0.03 まで |
      | 区分ごとの正答率の低下（n ≥ 8） | 0.05 まで |
      | 正解→誤答の行 | 5% まで |
      | 崩れたペア | 5% まで |
-     | McNemar | 既定は報告だけ。`mcnemar_alpha` を入れると p < alpha も条件にする |
-   - すべて通ったときだけ `round-NNN/evaluate/candidate.json` を書く（形は下の「候補 JSON」）。書く直前に adapter の sha256 をもう一度確かめる。
-     通らなければ候補は書かず、その巡は `rejected` で終わる。
-   - 合格した候補は、次の巡の基準（incumbent）になる。基準の dev 予測は記録して、次の巡でも使い回す（sha256 で照合する）。
+
+     **held**（退行は無く正答率も上がったが、改善の根拠が足りない。1 つでも届かなければ保留）
+
+     | 条件 | 既定 |
+     |---|---|
+     | 正答率の向上 | `min_acc_gain` 0.02 以上 |
+     | dev の独立な族の数 | `min_dev_families` 20 以上 |
+     | 改善した族 − 悪化した族 | `min_gain_families` 5 以上 |
+     | 族ごとの検定の p 値 | `family_alpha` 0.05 未満 |
+     | 改善した族のひな形の種類 | `min_gain_templates` 2 以上 |
+     | 行単位の McNemar | 既定は報告だけ。`mcnemar_alpha` を入れると p < alpha も要る |
+
+     **candidate**: どちらにも当たらない。
+   - 族ごとの検定: 対照ペア・同じ族・族の鍵を 1 つでも共有する行を、1 つの独立な単位にまとめる。単位ごとに正答数の差
+     （候補 − 基準）を出し、符号を入れ替えた全通りの中で今回以上の改善になる割合を p とする（片側の正確検定）。
+     同じ族の問いが 30 問よくなっても、独立な証拠は 1 つと数える。悪化が無ければ、5 つの族の改善で p = 1/32 になる。
+   - candidate のときだけ `round-NNN/evaluate/candidate.json` を書く（形は下の「候補 JSON」）。書く直前に adapter の sha256 と
+     ルーターの検査をもう一度確かめる。held は理由と根拠を `hold.json` に書く。held と rejected では基準を変えない。
+   - 候補は、次の巡の基準（incumbent）になる。基準の dev 予測は記録して、次の巡でも照合し直して使い回す。
+
+### 予測の出どころの照合
+
+`predict_lora_synth.py` は、予測と一緒に `<予測>.prov.json` を書く。analyze・evaluate・`init --baseline-dev-pred` は、予測を次と照合する。
+ファイルの更新時刻は見ない。
+
+| 対象 | 照合するもの |
+|---|---|
+| 基盤 | フォルダの全ファイルの sha256（`__pycache__`・`.cache` を除く）が init のときと同じ |
+| adapter | `adapters.safetensors` と `adapter_config.json` の sha256・場所。基準が元の 8bit なら adapter なし |
+| 推論の条件 | 読み出し方・`max_tokens`（設定の既定 4096）・serve_config・推論コードの sha256 が決めたとおり。基準と候補では、ライブラリの版・ラベル・画素も同じ |
+| 入力 | 行ごとの内容の sha256、行の過不足、画像の sha256（予測の直前と直後に確認）、モデルに渡したトークン列（基準と候補で同じ） |
+| 予測 | ファイルの sha256・行数・id の重複。確率は有限・非負・合計 1 で、数が選択肢と同じ |
+| 模擬 | 本物の H2OStudent 以外で作った予測は `simulated: true`。本物のサイクルでは使えない |
+
+- 記録が無い・欄が足りない・取り違え・行の不足は、断る（終了コード 2。状態は変わらないので、正しい予測を渡し直せる）。
+- 記録と中身の食い違い（書き換え）と、eval の予測の混入は、止める（3）。train の予測では dev の混入と、飛ばした行も止める。
+- 推論コードを変えると、前に作った予測は使えない。基準の dev 予測も作り直して `--base-pred` で渡す。
+
+### 模擬のサイクル
+
+`runs_root` か `base_model` が既定と違う、または `simulation=true` のサイクルは模擬になる。模擬では candidate.json を書かず、
+`simulated_candidate.json`（`{"simulated": true, "candidate": {…}}`）を書く。この形のままではルーターは受け取らない。
 
 ### 候補 JSON（ルーター向け）
 
@@ -87,8 +130,8 @@ CPU だけで回せる段階に分けたもの。予測と学習は GPU を使�
 {"schema_version": 1, "expert": "image|operation|ja", "adapter_dir": "絶対パス", "adapter_sha256": "adapters.safetensors の sha256", "status": "candidate"}
 ```
 
-サイクル側の `validate_candidate` で形を確かめる。並行して作られている `jevdistill/expert_router.py` の `validate_candidate`
-（読むだけ）でも通ることを、テストと模擬一巡で確かめた。登録簿への submit・有効化はしない。
+書く前に、サイクル側とルーター側（`jevdistill/expert_router.py`）の `validate_candidate` を両方通す。登録簿への submit・有効化はしない。
+テストでは、偽の基盤と小さな LoRA で書いた候補を一時フォルダの登録簿に渡し、受け取り・人の承認・照合まで通ることを確かめた。
 
 ## 手順
 
@@ -99,7 +142,8 @@ $CLI init --work $W --dataset data/lora-synth/v1-small --expert ja [--baseline-a
     [--set existing=heavy] [--train-arg=--steps --train-arg=300]
 $CLI status --work $W                  # 次の段階と、予測（GPU）のコマンド
 # ↓ GPU。本番学習が止まっているときにユーザーが回す（status が出すコマンド）
-.venv-h2o/bin/python scripts/predict_lora_synth.py --data $W/views/train --splits train --out $W/pred-train-r001-base.jsonl
+.venv-h2o/bin/python scripts/predict_lora_synth.py --data $W/views/train --splits train \
+    --model <基盤の絶対パス> --max-tokens 4096 --out $W/pred-train-r001-base.jsonl
 $CLI analyze  --work $W --pred $W/pred-train-r001-base.jsonl
 $CLI remedial --work $W
 $CLI plan     --work $W --compat       # plan.json を読む
@@ -107,7 +151,7 @@ $CLI approve  --work $W --plan-sha <plan_sha256> --run-name ic-ja-c1-ja-r1
 $CLI train    --work $W --execute      # 本番学習が止まっているときだけ。--execute なしは表示だけ
 # ↓ GPU。候補と基準の dev 予測（status が出すコマンド）
 $CLI evaluate --work $W --cand-pred <候補の dev 予測> --base-pred <基準の dev 予測>
-$CLI status   --work $W                # candidate.json の場所。次の巡は analyze から
+$CLI status   --work $W                # candidate.json / hold.json の場所。次の巡は analyze から
 ```
 
 - `views/train/train.jsonl` と `views/dev/dev.jsonl` は、init のときに作る expert の分野だけの写し。予測はこれに対して作る。
@@ -137,46 +181,40 @@ $CLI status   --work $W                # candidate.json の場所。次の巡は
 - ネットワーク・ダウンロード・インストール・外部 API・課金・サーバーを使わない。mlx / torch を import しない。
 - 予測と学習は自分では回さない。予測のコマンドは出すだけ。学習は了承の後に `--execute` を付けたときだけ実行する。
 - 本番学習に干渉しない。`train_h2o_student.py` が動いていれば学習を始めない。CPU の段階は nice で動く。
-- 本番に自動で反映しない。書くのは作業フォルダの candidate.json だけで、ルーターの登録簿・models/・runs/ には書かない
+- 本番に自動で反映しない。書くのは作業フォルダの中だけで、ルーターの登録簿・models/・runs/ には書かない
   （runs/ に書くのは了承済みの学習そのものだけ）。
 - 最終評価（eval）は判断に使わない。予測を受け付けない。dev は比較にだけ使い、教材にも best 選びにも使わない。
 - 教師は生成ルールだけ。Jev / Gemini Decision の出力は使わない。Hydrogen（`hydrogen/`）は使わない。外部の有志コードは使わない。
 - 既存のファイル（synth_* / make_lora_synth / train_h2o_student / data/ / licenses.json など）は読むだけで、変えていない。
 
-## 今回の実測（2026-12-18、CPU だけ。本番学習 v3-s4 が動いている横で nice 15）
+## 今回の実測（2026-12-18、CPU だけ、nice 15）
 
-- `tests/test_improvement_cycle.py`: 20 件すべて通過（7.3 秒）。内容:
-  - 一巡の通し（ja、`existing=light`）と、2 巡目が弱点なしで閉じること
-  - 不合格では候補を書かないこと、1 つのひな形の退行で不合格になること
-  - dev / eval の予測の混入・予測の欠けで止まること、本番学習の検出、了承が 1 回だけ使えること、了承の後に入力を変えると止まること
-  - 計画と違う adapter を拒むこと、出力・監査記録の改ざんの検出、落ちた後の再開と残ったロックの片付け、同時に使えないこと
-  - 漏洩・教師の検査、正解位置を回すこと、断った操作の記録、CLI、image の一巡（Pillow とヒラギノがあるとき）
-  - 既存の `tests/test_lora_synth.py`（21 件）も通過
-- 模擬一巡: CLI で `data/lora-synth/v1-small` を読むだけで使い、作業フォルダは一時領域に置いた。
-  - 予測は決定則（train と基準の dev は先頭を 0.9、候補の dev は正解を 0.85）で、学習は偽の adapter で置き換えた。
-  - 設定は `with_base` あり・`existing=heavy`・`--compat`。
+- `tests/test_improvement_cycle.py`: 39 件すべて通過（約 11 秒）。`tests/test_lora_synth.py` と `tests/test_expert_router.py` も通過。
+- 変異試験: 照合と判定の条件を 18 か所、1 つずつ外した写しでテストを回し、18 か所すべてで失敗した（外す前は 39 件通過）。
+- 模擬一巡: CLI で `data/lora-synth/v1-small` を読むだけで使った（`existing=heavy`・`with_base`・`--compat`。作業フォルダは一時領域）。
+  予測は決定則（基準は先頭を 0.9、候補は正解を 0.85）、学習は偽の adapter。**モデルの性能の測定ではない。**
 
-  | expert | train（正答率 / 誤答・過信） | 類題 | 監査（誤り・警告・重なり） | 書き出し（text / screens） | dev（行 / 組） | 判定 | 時間 |
-  |---|---|---|---|---|---|---|---|
-  | ja | 120（0.458 / 65・65） | 240 行 | 0・0・0 | 20,354 / 840 | 54 / 27 | 候補 | 15 秒 |
-  | image | 60（0.450 / 33・33） | 120 行 | 0・0・0 | 19,994 / 1,020 | 42 / 21 | 候補 | 24 秒 |
-  | operation | 60（0.417 / 35・35） | 118 行 | 0・0・0 | 20,054 / 958 | 36 / 18 | 候補 | 26 秒 |
+  | expert | train | 類題（監査の誤り） | dev（行 / 独立な族） | 改善した族 | 判定 | 時間 |
+  |---|---|---|---|---|---|---|
+  | ja | 120 | 240 行（0） | 54 / 21 | 21 | simulated_candidate | 13 秒 |
+  | image | 60 | 120 行（0） | 42 / 11 | 11 | held（族が 20 未満） | 22 秒 |
+  | operation | 60 | 118 行（0） | 36 / 11 | 11 | held（族が 20 未満） | 20 秒 |
 
-  - 学習側の分け方: ja の生成行は teacher 324・replay 30・train 内の dev_text 6（train の行が学習側の dev に回ったもので、生成した dev ではない）。
-    image の生成行は image 180、operation は teacher 60・image 118。保留 0、holdout との重なりで外れた行 0。
-  - 了承の前の `train --execute` は断った（終了コード 2）。了承の後の `--execute` は、試験用の runs_root なので断った（2）。どちらも監査記録に残った。
-  - 候補 JSON 3 つは、サイクル側とルーター側の `validate_candidate` を通った。
+  - 了承の前と後の `train --execute`（試験用の runs_root）と、元の 8bit の予測を候補として渡した evaluate は、どれも断った（2）。
 
 ## 見つけたこと・未検証・既知の限界
 
-- **既存の `synth_score.make_remedial` の偏り（変えていない）**: 元の行ごとに PairBuilder を作り直し、正解位置の数を進めない。
-  そのため類題の 1 問目の正解が、choice ではいつも先頭になる。実データで 4 択の類題 50 行のうち 25 行が先頭だった。
-  サイクルは位置を回す `make_remedial_balanced` を使い、監査で正解位置の偏り（4 択で 16 行以上かつずれ 0.2 超）を誤りにする。
-  `make_lora_synth.py remedial` を直接使う場合は、この偏りが残る。
-- 予測ファイルにはモデルの識別子が無いので、どのモデルの予測かまでは確かめられない。確かめられるのは、候補の予測が adapter より新しいことだけ。
-  analyze の `--model-label` は自己申告。
-- dev が小さい（36〜54 行）。`min_acc_gain` 0.01 は 1 行（1/54 ≈ 0.019）より小さいので、1 行の改善でも条件を満たす。
-  本番で使う前に dev を大きくするか、`mcnemar_alpha` を設定することを勧める。
+- **image と operation は、今の教材では候補まで進めない。** dev の独立な族が 11 で、`min_dev_families` 20 に届かない。
+  `--dev-pairs` を 3 から 12 に増やしても、行が増えるだけで族は 11 のまま（族の割り当て `synth_core.FAMILY_SHARE` の dev が 10% のため）。
+  進めるには、ひな形か族を増やすか、dev の割り当てを増やす。しきい値を下げるなら、証拠が弱くなることを承知で init の `--set` で決める。
+- ja の dev も族は 21 しかない。小さな改善は、本物でも保留になりやすい。
+- 同じ dev を最大 5 巡まで使う。検定の p は巡の数で補正していないので、巡を重ねるほど偶然通る見込みが上がる。
+- 出どころの記録は署名ではない。取り違え・欠け・書き換え・模擬の混入は見つけるが、記録ごと辻褄を合わせて作り直した偽造は防げない。
+- 基盤の指紋は init で 1 回、予測で 2 回、約 4.8 GB を読む。
+- **choice の正解位置**: `synth_score.make_remedial` は 2026-12-18 に直り、1 問目の正解が先頭に固定されなくなった
+  （ペアの 2 行の位置をまとめて数え、偏りが最小に近い位置から seed で選ぶ）。サイクルの `make_remedial_balanced` は位置を
+  順に回すので先頭には固定されないが、0, 1, 2, … の周期が残る。監査では偏り（4 択で 16 行以上かつずれ 0.2 超）を誤りにするが、
+  周期は見ていない。
 - 実際の GPU での予測・学習・`train --execute` は回していない。`subprocess_runner` は、偽の runner と同じ呼び方で動く前提。
   register が読む `best/adapter_config.json` の run_config の欄名は、train_h2o_student.py の今の保存の形（`save_adapters` の extra）に合わせている。
 - 了承した人が誰かは確かめない。CLI で plan_sha256 と run 名を打ち込んだことだけを記録する。

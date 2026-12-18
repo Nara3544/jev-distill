@@ -145,13 +145,16 @@ def cmd_register(a):
 def cmd_evaluate(a):
     def go(c):
         res = c.evaluate(a.cand_pred, base_pred=a.base_pred)
-        brief = {k: res[k] for k in ("n", "pairs", "base", "cand", "delta", "mcnemar_p", "failed", "improved")}
+        brief = {k: res[k] for k in ("n", "pairs", "base", "cand", "delta", "evidence", "mcnemar_p", "failed", "hold", "verdict",
+                                     "status")}
         brief["regressed_groups"] = [g for g in res["groups"] if g["regressed"]]
         _print(brief)
-        if res["improved"]:
-            print(f"\n改善候補: {os.path.join(c._round_dir(res['round']), 'evaluate', 'candidate.json')}（本番には反映していない）")
-        else:
-            print("\n改善候補なし（候補 JSON は書いていない）")
+        d = os.path.join(c._round_dir(res["round"]), "evaluate")
+        msg = {"candidate": f"改善候補: {os.path.join(d, 'candidate.json')}（本番には反映していない）",
+               "simulated_candidate": f"模擬のサイクルの合格: {os.path.join(d, 'simulated_candidate.json')}（本物の候補ではない）",
+               "held": f"保留（改善の根拠が足りない。候補 JSON は書いていない）: {os.path.join(d, 'hold.json')}",
+               "rejected": "改善候補なし（候補 JSON は書いていない）"}[res["status"]]
+        print("\n" + msg)
     _with(a, go)
 
 
@@ -205,7 +208,7 @@ def main():
     s.add_argument("--execute", action="store_true")
     s = p("register", cmd_register, "手で回した学習の adapter を登録する")
     s.add_argument("--adapter-dir", default=None, help="既定は計画の expected_adapter_dir")
-    s = p("evaluate", cmd_evaluate, "dev で基準と比べ、改善なら候補 JSON を書く")
+    s = p("evaluate", cmd_evaluate, "dev で基準と比べ、改善の根拠がそろえば候補 JSON を書く")
     s.add_argument("--cand-pred", required=True)
     s.add_argument("--base-pred", default=None)
     s = p("redo", cmd_redo, "進行中の round の段階をやり直す（その段階以降を退避）")

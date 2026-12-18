@@ -43,7 +43,7 @@
 | `jevdistill/synth_screens.py` | 画像のひな形（screen / action / state_change）。screens-v3 の Canvas・配色・書体を共通で使う。Pillow が要る |
 | `jevdistill/synth_score.py` | 予測の採点、train の誤答・過信の抽出、類題、学習の経路への書き出し、学習側の分け方と shim での互換確認 |
 | `scripts/make_lora_synth.py` | CLI（generate / check / score / remedial / export / baseline） |
-| `scripts/predict_lora_synth.py` | H2O（元の 8bit か LoRA）で予測を書く。**MLX でモデルを読む（GPU）。今回は動かしていない** |
+| `scripts/predict_lora_synth.py` | H2O（元の 8bit か LoRA）で、予測と出どころの記録（`<予測>.prov.json`。`IMPROVEMENT_CYCLE.md` を参照）を書く。**MLX でモデルを読む（GPU）。今回は動かしていない** |
 | `tests/test_lora_synth.py` | テスト（CPU だけ、一時フォルダだけに書く） |
 
 出力（例 `data/lora-synth/v1-small/`）: `train.jsonl`, `dev.jsonl`, `eval.jsonl`, `<split>/*.png`, `manifest.json`, `eval_lock.json`, `check_report.json`。

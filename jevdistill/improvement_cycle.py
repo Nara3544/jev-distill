@@ -15,16 +15,19 @@
                 rejected … 退行か、改善なし（正答率が上がらない）
                 held     … 退行は無く正答率も上がったが、根拠が足りない（dev の族が少ない・改善した族が少ない・p が大きい・
                            1 つのひな形だけ）。保留の理由を hold.json に書き、候補は書かない
-                candidate… すべて通ったときだけ候補 JSON を書く（模擬のサイクルでは simulated_candidate.json）
+                candidate… すべて通り、ルーター（expert_router）の検査も通ったときだけ候補 JSON を書く
+                           （模擬のサイクルでは simulated_candidate.json）
   予測の受け取り … predict_lora_synth.py が書く出どころの記録（<予測>.prov.json。pred_provenance）を照合する:
-              基盤と adapter の内容の sha256・推論の条件・入力の行ごとの sha256・予測ファイルの sha256。記録が無い・古い形式・
-              別の候補の予測・入力の違い・模擬の予測（本物のサイクルで）は受け付けない。書き換えは halt。mtime には頼らない
+              基盤と adapter の内容の sha256・推論の条件（基準と候補で同じ、かつ決めた条件）・入力の行ごとの sha256・
+              予測ファイルの sha256。記録が無い・欄の不足・古い形式・別の候補の予測・入力の違い・予測の欠け・模擬の予測
+              （本物のサイクルで）は断る（状態は変えない）。書き換えと、eval の予測の混入は halt。mtime には頼らない
 
 守ること:
   - 本番に自動で反映しない。候補 JSON（{"schema_version":1,"expert","adapter_dir","adapter_sha256","status":"candidate"}）を
     作業フォルダに書くだけ。ルーターの設定・models/・runs/ には書かない
   - 模擬（simulation）のサイクル（試験用の runs_root・基盤、または simulation=true）は candidate.json を書かない。
-    合格しても simulated_candidate.json（同じ形）と round の status "simulated_candidate" だけ
+    合格しても simulated_candidate.json（{"simulated": true, "candidate": 候補と同じ形}。このままではルーターは受け取らない）と
+    round の status "simulated_candidate" だけ
   - eval（最終評価）は読まない・予測を受け付けない。dev は比較にだけ使い、教材・best 選びには使わない
     （学習の best 選びは既存の screens-v3 dev / dev-ja。生成した dev / eval は --holdout で学習から外すための一覧としてだけ渡す）
   - 教師は生成ルール（label_source="rule"）だけ。Jev / Gemini Decision の出力が紛れていたら止める
@@ -48,6 +51,7 @@ import subprocess
 import time
 from collections import defaultdict
 
+from . import expert_router as router  # 候補の形と adapter の互換の検査だけに使う（登録簿には触らない。標準ライブラリだけ）
 from . import pred_provenance as prov
 from . import synth_core as core
 
@@ -86,6 +90,7 @@ DEFAULTS = {
     "train_args": [],          # train_h2o_student.py に足す引数（--steps など。RESERVED_TRAIN_FLAGS は不可）
     "runs_root": DEFAULT_RUNS_ROOT,
     "base_model": DEFAULT_BASE_MODEL,
+    "max_tokens": 4096,        # 予測の max_tokens（予測の記録と一致しなければ受け付けない）
     "simulation": False,       # true で模擬のサイクル（candidate.json を書かない）。runs_root・base_model が既定でなくても模擬
     "base_screens_dev": os.path.join(core.ROOT, "data", "screens-v3", "dev.jsonl"),
     "base_dev_ja": os.path.join(core.ROOT, "data", "dev-ja", "dev_ja.jsonl"),
@@ -108,7 +113,7 @@ DEFAULTS = {
     "min_group_n": 8,          # これより少ない区分は退行の判定に使わない（報告はする）
     "max_lost_ratio": 0.05,    # 基準で正解・候補で誤答の行の割合の上限
     "max_lost_pair_ratio": 0.05,
-    "mcnemar_alpha": None,     # 数値を入れると行単位の McNemar p < alpha も条件にする（行は独立でないので既定は報告だけ）
+    "mcnemar_alpha": None,     # 数値を入れると行単位の McNemar p < alpha も要る（届かなければ保留。行は独立でないので既定は報告だけ）
 }
 
 
@@ -408,6 +413,15 @@ class Cycle:
             if baseline_dev_pred:
                 self._set_incumbent_dev_pred(baseline_dev_pred, dev)
             self._save()
+        except BaseException as e:
+            # 始められなかった: ここで作ったものだけ片付ける（work は空か無かった）。同じ場所で init し直せる
+            shutil.rmtree(os.path.join(work, "views"), ignore_errors=True)
+            for n in ("audit.jsonl", "state.json", "baseline_pred_dev.jsonl", prov.prov_path("baseline_pred_dev.jsonl")):
+                if os.path.exists(os.path.join(work, n)):
+                    os.unlink(os.path.join(work, n))
+            if isinstance(e, CycleHalt):
+                raise CycleError(str(e)) from e
+            raise
         finally:
             self._release()
         return self
@@ -662,7 +676,7 @@ class Cycle:
                 "dir": m.get("adapter_dir")}
 
     def _load_pred(self, path, what, manifest_path=None):
-        """予測と出どころの記録を読む（中身が記録どおりか）。戻り (manifest, pred_rows)。"""
+        """予測と出どころの記録を読む（中身が記録どおりか・決めた推論の条件か）。戻り (manifest, pred_rows)。"""
         if not path or not os.path.exists(path):
             raise CycleError(f"{what}の予測ファイルが無い: {path}")
         try:
@@ -673,6 +687,9 @@ class Cycle:
             raise CycleError(f"{what}の予測を受け付けない（{e.kind}）: {e}") from e
         if man.get("simulated") and not self.state.get("simulation"):
             raise CycleError(f"{what}の予測は模擬（simulated=true。{man.get('student')}）。本物のサイクルでは受け付けない")
+        bad = prov.check_inference(man, model_dir=self.state["base_model"]["dir"], max_tokens=self.state["config"]["max_tokens"])
+        if bad:
+            raise CycleError(f"{what}の予測の推論の条件が合わない: " + " / ".join(bad[:5]))
         return man, rows
 
     def _match_pred(self, what, man, rows, expected_rows, model, forbid_ids=()):
@@ -683,11 +700,21 @@ class Cycle:
             raise CycleError(f"{what}の予測が期待と合わない（取り違え・古い予測）: " + " / ".join(bad[:5]))
 
     @staticmethod
-    def _copy_pred(src, man_src, dst):
-        """予測と出どころの記録を作業フォルダに写す。"""
+    def _copy_pred(src, dst, man):
+        """予測と出どころの記録を作業フォルダに写し、写しが照合したもの（man）と同じか確かめる。"""
         shutil.copyfile(src, dst)
-        shutil.copyfile(man_src, prov.prov_path(dst))
-        return [dst, prov.prov_path(dst)]
+        shutil.copyfile(prov.prov_path(src), prov.prov_path(dst))
+        try:
+            got, _rows = prov.load_verified(dst)
+        except prov.ProvenanceError as e:
+            raise CycleHalt(f"写した予測が記録と合わない（写す間に変わった）: {e}") from e
+        if got != man:
+            raise CycleHalt(f"照合した後に予測が差し替わった: {src}")
+
+    def _pred_ref(self, path, man):
+        """incumbent の dev 予測の控え（次の巡で使い回す）。"""
+        return {"path": os.path.relpath(path, self.work), "sha256": man["output"]["sha256"],
+                "manifest_sha256": man["manifest_sha256"]}
 
     # ------------------------------------------------------------ 1) analyze
     def analyze(self, pred_path, model_label=None):
@@ -716,13 +743,13 @@ class Cycle:
             train_rows += [r for r in core.read_jsonl(p) if r.get("domain") in self.state["domains"]]
         allowed = {r["id"] for r in train_rows}
         man, prow = self._load_pred(pred_path, "train ")
-        preds = sc.load_predictions(pred_path)
+        preds = _as_preds(prow)
         _pk, dev_ids, eval_ids = self._protected(with_existing=False)
         leaked = sorted({str(r["id"]) for r in prow} & (dev_ids | eval_ids))
         if leaked:
             raise CycleHalt(f"train の予測に dev / eval の予測が {len(leaked)} 件混ざっている（例 {leaked[:3]}）。"
                             "弱点は train の予測だけから取る")
-        unknown = sorted(set(preds) - allowed)
+        unknown = sorted({str(r["id"]) for r in prow} - allowed)
         if unknown:
             raise CycleError(f"この expert の train に無い id の予測が {len(unknown)} 件ある（例 {unknown[:3]}）")
         # 基準のモデル（基盤 ＋ incumbent の adapter）で、この train（＋前の巡の類題）を予測したものか
@@ -737,18 +764,18 @@ class Cycle:
         sel = _select(mist, cfg["max_sources"], cfg["max_per_template"])
         d = os.path.join(self._round_dir(rd["n"]), "analyze")
         os.makedirs(d)
-        self._copy_pred(pred_path, prov.prov_path(pred_path), os.path.join(d, "pred_train.jsonl"))
+        self._copy_pred(pred_path, os.path.join(d, "pred_train.jsonl"), man)
         atomic_write_jsonl(os.path.join(d, "mistakes.jsonl"), sel)
         brief = {k: v for k, v in rep["train"].items() if not k.startswith("by_")}
         atomic_write_json(os.path.join(d, "weakness.json"), {
-            "round": rd["n"], "model": inc_label, "pred": os.path.abspath(pred_path), "pred_sha256": file_sha(pred_path),
+            "round": rd["n"], "model": inc_label, "pred": os.path.abspath(pred_path), "pred_sha256": man["output"]["sha256"],
             "overconf": cfg["overconf"], "train": brief, "by_domain": rep["train"]["by_domain"],
             "by_template": rep["train"]["by_template"], "by_tag": rep["train"]["by_tag"], "weak_templates": weak,
             "mistakes": len(mist), "selected": len(sel),
             "by_reason": _count(m["reason"] for m in mist),
             "provenance": {"manifest_sha256": man["manifest_sha256"], "model_sha256": man["model"]["sha256"],
                            "adapter": man["adapter"], "simulated": man["simulated"], "inference": man["inference"]}})
-        det = {"pred_sha256": file_sha(pred_path), "rows": len(train_rows), "acc": brief["acc"], "mistakes": len(mist),
+        det = {"pred_sha256": man["output"]["sha256"], "rows": len(train_rows), "acc": brief["acc"], "mistakes": len(mist),
                "overconfident": brief["overconfident"], "selected": len(sel), "model": inc_label,
                "pred_manifest_sha256": man["manifest_sha256"], "simulated_pred": man["simulated"]}
         self._finish_stage(rd, "analyze", d, det)
@@ -1047,96 +1074,124 @@ class Cycle:
                 diffs.append(f"{key}: {rc.get(key)!r} ≠ {want.get(flag)!r}")
         if diffs:
             raise CycleHalt(f"adapter の run_config が計画と違う: {diffs[:4]}")
-        asha = file_sha(st)
+        self._router_check(ad)
+        asha, csha = file_sha(st), file_sha(os.path.join(ad, "adapter_config.json"))
         d = os.path.join(self._round_dir(rd["n"]), "train")
         os.makedirs(d)
-        rec = {"adapter_dir": ad, "adapter_sha256": asha, "plan_sha256": sha, "step": prog.get("step"),
+        rec = {"adapter_dir": ad, "adapter_sha256": asha, "adapter_config_sha256": csha, "plan_sha256": sha,
+               "step": prog.get("step"),
                "registered": now(), "adapter_mtime": os.path.getmtime(st)}
         atomic_write_json(os.path.join(d, "adapter.json"), rec)
-        self._finish_stage(rd, "train", d, {"adapter_dir": ad, "adapter_sha256": asha, "step": prog.get("step")})
+        self._finish_stage(rd, "train", d, {"adapter_dir": ad, "adapter_sha256": asha, "adapter_config_sha256": csha,
+                                            "step": prog.get("step")})
         return rec
+
+    def _router_check(self, adapter_dir):
+        """ルーターの submit と同じ検査（設定・safetensors の見出し・基盤の版）。読むだけで、登録簿には触らない。"""
+        try:
+            cfg, _sha = router.load_adapter_config(os.path.join(adapter_dir, router.CONFIG_FILE))
+            router.check_adapter(os.path.join(adapter_dir, router.ADAPTER_FILE), cfg,
+                                 router.base_identity(self.state["base_model"]["dir"]))
+        except router.RouterError as e:
+            raise CycleHalt(f"adapter がルーターの検査を通らない: {e}") from e
+
+    @staticmethod
+    def _verify_registered(reg):
+        for name, key in (("adapters.safetensors", "adapter_sha256"), ("adapter_config.json", "adapter_config_sha256")):
+            p = os.path.join(reg["adapter_dir"], name)
+            if not os.path.exists(p) or file_sha(p) != reg[key]:
+                raise CycleHalt(f"登録した adapter が変わっている: {p}")
 
     # ------------------------------------------------------------ 6) evaluate（dev で基準と比べる）
     def evaluate(self, cand_pred, base_pred=None):
         return self.run_stage("evaluate", self._evaluate, cand_pred, base_pred)
 
-    def _evaluate(self, cand_pred, base_pred):
-        from . import synth_score as sc
+    def _load_dev_pred(self, what, path, dev, model, eval_ids):
+        """dev の予測を受け取る: 記録どおり・このモデル・この dev の全行・予測の欠けなし。戻り (manifest, pred_rows)。"""
+        man, rows = self._load_pred(path, what)
+        ev = sorted({str(r["id"]) for r in rows} & eval_ids)
+        if ev:
+            raise CycleHalt(f"{what}の予測に eval（最終評価）の予測が {len(ev)} 件ある。最終評価は判断に使わない")
+        self._match_pred(what, man, rows, dev, model, forbid_ids=eval_ids)
+        skipped = sorted(str(r["id"]) for r in rows if "p" not in r)
+        if skipped:
+            raise CycleError(f"{what}の dev 予測が {len(skipped)}/{len(dev)} 件欠けている（飛ばした行。例 {skipped[:3]}）")
+        return man, rows
 
+    def _evaluate(self, cand_pred, base_pred):
         rd = self._require("evaluate")
         cfg = self.state["config"]
         reg = _load_json(os.path.join(self._round_dir(rd["n"]), "train", "adapter.json"))
-        st = os.path.join(reg["adapter_dir"], "adapters.safetensors")
-        if not os.path.exists(st) or file_sha(st) != reg["adapter_sha256"]:
-            raise CycleHalt("登録した adapter が変わっている")
-        if os.path.getmtime(cand_pred) + 1 < os.path.getmtime(st):
-            raise CycleHalt("候補の dev 予測が adapter より古い（この adapter の予測でない）")
+        self._verify_registered(reg)
         _train, dev = self._views()
-        dev_ids = {r["id"] for r in dev}
         inc = self.state["incumbent"]
         if base_pred is None:
-            if not inc.get("dev_pred"):
+            ref = inc.get("dev_pred")
+            if not ref:
                 raise CycleError(f"基準 {inc['label']} の dev 予測が要る（--base-pred）")
-            base_pred = os.path.join(self.work, inc["dev_pred"]["path"])
-            if file_sha(base_pred) != inc["dev_pred"]["sha256"]:
+            base_pred = os.path.join(self.work, ref["path"])
+            if not os.path.exists(base_pred) or file_sha(base_pred) != ref["sha256"]:
                 raise CycleHalt("基準の dev 予測が記録と違う")
         _pk, _all_dev, eval_ids = self._protected(with_existing=False)
-        P = {}
-        for tag, path in (("base", base_pred), ("cand", cand_pred)):
-            pr = sc.load_predictions(path)
-            ev = sorted(set(pr) & eval_ids)
-            if ev:
-                raise CycleHalt(f"{tag} の予測に eval（最終評価）の予測が {len(ev)} 件ある。最終評価は判断に使わない")
-            other = sorted(set(pr) - dev_ids)
-            if other:
-                raise CycleHalt(f"{tag} の予測に expert の dev 以外の id が {len(other)} 件ある（例 {other[:3]}）")
-            lack = sorted(dev_ids - set(pr))
-            if lack:
-                raise CycleHalt(f"{tag} の dev 予測が {len(lack)}/{len(dev_ids)} 件欠けている（例 {lack[:3]}）")
-            P[tag] = pr
-        res = compare(dev, P["base"], P["cand"], cfg)
+        model = {"kind": "adapter", **{k: reg[k] for k in ("adapter_dir", "adapter_sha256", "adapter_config_sha256")}}
+        bman, brows = self._load_dev_pred("基準の ", base_pred, dev, inc, eval_ids)
+        cman, crows = self._load_dev_pred("候補の ", cand_pred, dev, model, eval_ids)
+        diff = prov.same_inference(bman, cman)
+        if diff:
+            raise CycleError(f"基準と候補で推論の条件が違う: {diff}（同じ条件で予測し直し、--base-pred でも渡す）")
+        dp = prov.same_prompts(brows, crows)
+        if dp:
+            raise CycleError(f"基準と候補でモデルに渡した入力が違う行が {len(dp)} 件（例 {dp[:3]}）")
+        res = compare(dev, _as_preds(brows), _as_preds(crows), cfg)
+        sim = bool(self.state["simulation"])
+        verdict = res["verdict"]
+        status = "simulated_candidate" if verdict == "candidate" and sim else verdict
+        cand = {"schema_version": CANDIDATE_SCHEMA_VERSION, "expert": self.state["expert"],
+                "adapter_dir": reg["adapter_dir"], "adapter_sha256": reg["adapter_sha256"], "status": "candidate"}
+        if verdict == "candidate":
+            # 候補を書く前に、形と adapter をルーターの検査でもう一度確かめる
+            self._router_check(reg["adapter_dir"])
+            validate_candidate(cand)
+            router.validate_candidate(cand)
         d = os.path.join(self._round_dir(rd["n"]), "evaluate")
         os.makedirs(d)
-        shutil.copyfile(base_pred, os.path.join(d, "pred_dev_base.jsonl"))
-        shutil.copyfile(cand_pred, os.path.join(d, "pred_dev_candidate.jsonl"))
-        res.update({"round": rd["n"], "base": inc["label"], "candidate": reg["adapter_dir"],
-                    "candidate_sha256": reg["adapter_sha256"], "base_pred_sha256": file_sha(base_pred),
-                    "cand_pred_sha256": file_sha(cand_pred)})
+        bp, cp = os.path.join(d, "pred_dev_base.jsonl"), os.path.join(d, "pred_dev_candidate.jsonl")
+        self._copy_pred(base_pred, bp, bman)
+        self._copy_pred(cand_pred, cp, cman)
+        pv = lambda m: {"pred_sha256": m["output"]["sha256"], "manifest_sha256": m["manifest_sha256"],  # noqa: E731
+                        "model_sha256": m["model"]["sha256"], "adapter": m["adapter"], "simulated": m["simulated"]}
+        res.update({"round": rd["n"], "status": status, "simulation": sim, "base": inc["label"],
+                    "candidate": reg["adapter_dir"], "candidate_sha256": reg["adapter_sha256"],
+                    "provenance": {"base": pv(bman), "candidate": pv(cman), "inference": cman["inference"]}})
         atomic_write_json(os.path.join(d, "evaluation.json"), res)
-        if res["improved"]:
-            # 書く直前に adapter をもう一度確かめる
-            if file_sha(st) != reg["adapter_sha256"]:
-                raise CycleHalt("候補を書く直前に adapter が変わった")
-            cand = {"schema_version": CANDIDATE_SCHEMA_VERSION, "expert": self.state["expert"],
-                    "adapter_dir": reg["adapter_dir"], "adapter_sha256": reg["adapter_sha256"], "status": "candidate"}
-            validate_candidate(cand)
-            atomic_write_json(os.path.join(d, "candidate.json"), cand)
-        self._finish_stage(rd, "evaluate", d, {k: res[k] for k in ("improved", "failed", "delta")})
-        if res["improved"]:
-            self.state["incumbent"] = {"kind": "adapter", "label": "adapter:" + reg["adapter_dir"],
-                                       "adapter_dir": reg["adapter_dir"], "adapter_sha256": reg["adapter_sha256"],
-                                       "round": rd["n"], "dev_pred": {
-                                           "path": os.path.relpath(os.path.join(d, "pred_dev_candidate.jsonl"), self.work),
-                                           "sha256": res["cand_pred_sha256"]}}
-            self._end_round(rd, "candidate", {"candidate": os.path.relpath(os.path.join(d, "candidate.json"), self.work)})
+        out = None
+        if verdict == "candidate":
+            self._verify_registered(reg)  # 書く直前にもう一度
+            out = os.path.join(d, "simulated_candidate.json" if sim else "candidate.json")
+            atomic_write_json(out, {"simulated": True, "candidate": cand} if sim else cand)
+        elif verdict == "held":
+            out = os.path.join(d, "hold.json")
+            atomic_write_json(out, {"status": "held", "expert": self.state["expert"], "adapter_dir": reg["adapter_dir"],
+                                    "adapter_sha256": reg["adapter_sha256"], "reasons": res["hold"],
+                                    "evidence": res["evidence"], "simulation": sim})
+        self._finish_stage(rd, "evaluate", d, {k: res[k] for k in ("verdict", "status", "failed", "hold", "delta")})
+        if verdict == "candidate":
+            self.state["incumbent"] = dict(model, label="adapter:" + reg["adapter_dir"], round=rd["n"],
+                                           dev_pred=self._pred_ref(cp, cman))
         else:
-            if not inc.get("dev_pred"):
-                inc["dev_pred"] = {"path": os.path.relpath(os.path.join(d, "pred_dev_base.jsonl"), self.work),
-                                   "sha256": res["base_pred_sha256"]}
-            self._end_round(rd, "rejected", {"failed": res["failed"]})
+            inc["dev_pred"] = self._pred_ref(bp, bman)
+        self._end_round(rd, status, {"file": os.path.relpath(out, self.work) if out else None, "failed": res["failed"],
+                                     "hold": res["hold"]})
         return res
 
     def _set_incumbent_dev_pred(self, path, dev):
-        from . import synth_score as sc
-
-        pr = sc.load_predictions(path)
-        ids = {r["id"] for r in dev}
-        if set(pr) - ids:
-            raise CycleError("基準の dev 予測に expert の dev 以外の id がある")
+        eval_ids = {r["id"] for r in self._full_dataset().get("eval", [])}
+        man, _rows = self._load_dev_pred("基準の ", path, dev, self.state["incumbent"], eval_ids)
         dst = os.path.join(self.work, "baseline_pred_dev.jsonl")
-        shutil.copyfile(path, dst)
-        self.state["incumbent"]["dev_pred"] = {"path": "baseline_pred_dev.jsonl", "sha256": file_sha(dst)}
-        self._audit("baseline_dev_pred", detail={"sha256": file_sha(dst), "n": len(pr)})
+        self._copy_pred(path, dst, man)
+        self.state["incumbent"]["dev_pred"] = self._pred_ref(dst, man)
+        self._audit("baseline_dev_pred", detail={"sha256": man["output"]["sha256"], "manifest_sha256": man["manifest_sha256"],
+                                                 "n": len(dev)})
 
     # ------------------------------------------------------------ やり直し・状態
     def redo(self, stage, note):
@@ -1208,7 +1263,8 @@ class Cycle:
             data = os.path.join(self.work, "views", "dev")
         tag = tag or ("base" if split == "train" else "cand")
         out = os.path.join(self.work, f"pred-{split}-r{n:03d}-{tag}.jsonl")
-        cmd = [".venv-h2o/bin/python", "scripts/predict_lora_synth.py", "--data", data, "--splits", split]
+        cmd = [".venv-h2o/bin/python", "scripts/predict_lora_synth.py", "--data", data, "--splits", split,
+               "--model", self.state["base_model"]["dir"], "--max-tokens", str(self.state["config"]["max_tokens"])]
         if split == "train":
             for p in self._remedial_files(n - 1):
                 cmd += ["--extra", p]
@@ -1221,8 +1277,11 @@ class Cycle:
         return {"work": self.work, "name": st["name"], "expert": st["expert"], "domains": st["domains"],
                 "halted": st["halted"], "incumbent": {k: v for k, v in st["incumbent"].items() if k != "dev_pred"},
                 "rounds": [{"n": r["n"], "status": r.get("status"), "stages": list(r["stages"])} for r in st["rounds"]],
+                "simulation": st["simulation"],
                 "candidates": [os.path.join(self._round_dir(r["n"]), "evaluate", "candidate.json")
                                for r in st["rounds"] if r.get("status") == "candidate"],
+                "held": [os.path.join(self._round_dir(r["n"]), "evaluate", "hold.json")
+                         for r in st["rounds"] if r.get("status") == "held"],
                 "audit_entries": st["audit_n"], "next": self.next_step()}
 
 
@@ -1321,6 +1380,38 @@ def make_remedial_balanced(dataset_root, mist, out_root, seed, *, per_item=2, ro
 
 
 # ---------------------------------------------------------------- 比較
+def _as_preds(pred_rows) -> dict:
+    """照合済みの予測の行 → 採点の入力（synth_score.load_predictions と同じ形）。ファイルを読み直さない。"""
+    return {str(r["id"]): {"p": [float(x) for x in r["p"]]} for r in pred_rows if "p" in r}
+
+
+def family_evidence(dev, base_correct, cand_correct, cfg) -> tuple:
+    """改善の根拠を独立な族で見る。*_correct は行 id → 正誤。戻り (evidence, 保留の理由)。"""
+    unit = independent_units(dev)
+    diff, templates = defaultdict(int), defaultdict(set)
+    for r in dev:
+        g = int(cand_correct[r["id"]]) - int(base_correct[r["id"]])
+        diff[unit[r["id"]]] += g
+        if g > 0:
+            templates[unit[r["id"]]].add(r["template"])
+    up = sorted(u for u, x in diff.items() if x > 0)
+    down = sorted(u for u, x in diff.items() if x < 0)
+    tpl = sorted({t for u in up for t in templates[u]})
+    ev = {"families": len(diff), "improved": len(up), "worsened": len(down), "net": len(up) - len(down),
+          "p_value": signflip_p(diff.values()), "test": "sign-flip exact, one-sided, per independent family",
+          "improved_templates": tpl, "improved_families": up, "worsened_families": down}
+    hold = []
+    if ev["families"] < cfg["min_dev_families"]:
+        hold.append(f"dev の独立な族が {ev['families']} しかない（min_dev_families {cfg['min_dev_families']}）")
+    if ev["net"] < cfg["min_gain_families"]:
+        hold.append(f"改善した族 − 悪化した族が {len(up)} − {len(down)} = {ev['net']}（min_gain_families {cfg['min_gain_families']}）")
+    if not ev["p_value"] < cfg["family_alpha"]:
+        hold.append(f"族ごとの検定の p={ev['p_value']:.4f} が family_alpha {cfg['family_alpha']} 未満でない")
+    if len(tpl) < cfg["min_gain_templates"]:
+        hold.append(f"改善した族のひな形が {len(tpl)} 種類だけ（min_gain_templates {cfg['min_gain_templates']}）: {tpl}")
+    return ev, hold
+
+
 def _rows_scored(rows, preds, overconf):
     from . import synth_score as sc
 
@@ -1329,10 +1420,12 @@ def _rows_scored(rows, preds, overconf):
 
 
 def compare(dev, base_preds, cand_preds, cfg) -> dict:
-    """dev で基準と候補を比べる。戻り: 指標・差・退行・反転・合否（improved / failed の理由）。"""
+    """dev で基準と候補を比べる。戻り: 指標・差・退行・反転・根拠と判定。
+
+    verdict: failed（退行・改善なし）があれば rejected、無くて hold（根拠の不足）があれば held、どちらも無ければ candidate。"""
     rb, pb = _rows_scored(dev, base_preds, cfg["overconf"])
     rc, pc = _rows_scored(dev, cand_preds, cfg["overconf"])
-    failed = []
+    failed, hold = [], []
     if rb["missing"] or rc["missing"]:
         failed.append(f"dev の予測の欠け（基準 {rb['missing']}・候補 {rc['missing']}）")
     mean_pg = lambda per: (sum(r.get("p_gold", 0.0) for r in per.values()) / len(per)) if per else None  # noqa: E731
@@ -1343,8 +1436,10 @@ def compare(dev, base_preds, cand_preds, cfg) -> dict:
     delta = {k: (cand_m[k] - base_m[k]) if isinstance(cand_m[k], (int, float)) and isinstance(base_m[k], (int, float))
              else None for k in cand_m}
     if not failed:
-        if delta["acc"] is None or delta["acc"] <= 0 or delta["acc"] < cfg["min_acc_gain"] - 1e-12:
-            failed.append(f"正答率の向上 {delta['acc']} が min_acc_gain {cfg['min_acc_gain']} に届かない")
+        if delta["acc"] is None or delta["acc"] <= 0:
+            failed.append(f"正答率が上がっていない（{delta['acc']}）")
+        elif delta["acc"] < cfg["min_acc_gain"] - 1e-12:
+            hold.append(f"正答率の向上 {delta['acc']:+.4f} が min_acc_gain {cfg['min_acc_gain']} に届かない")
         if delta["pair_acc"] is not None and delta["pair_acc"] < -cfg["pair_tol"] - 1e-12:
             failed.append(f"ペア正答率が {delta['pair_acc']:+.4f} 下がった")
         for k, tol in (("nll", cfg["nll_tol"]), ("brier", cfg["brier_tol"]), ("ece", cfg["ece_tol"])):
@@ -1377,12 +1472,16 @@ def compare(dev, base_preds, cand_preds, cfg) -> dict:
         failed.append(f"基準で両方正解・候補で崩れたペアが {len(lost_pairs)}/{len(full)} 組")
     p = mcnemar_p(len(lost), len(gained))
     if cfg.get("mcnemar_alpha") is not None and not p < cfg["mcnemar_alpha"]:
-        failed.append(f"McNemar p={p:.4f} が alpha {cfg['mcnemar_alpha']} 未満でない")
+        hold.append(f"McNemar p={p:.4f} が alpha {cfg['mcnemar_alpha']} 未満でない")
+    evidence, more = family_evidence(dev, {i: r["correct"] for i, r in pb.items()}, {i: r["correct"] for i, r in pc.items()}, cfg)
+    hold += more
+    verdict = "rejected" if failed else "held" if hold else "candidate"
     return {"n": n, "pairs": len(full), "base": base_m, "cand": cand_m, "delta": delta, "groups": groups,
-            "lost": lost, "gained": gained, "lost_pairs": lost_pairs, "mcnemar_p": p,
-            "criteria": {k: cfg[k] for k in ("min_acc_gain", "pair_tol", "nll_tol", "brier_tol", "ece_tol", "group_tol",
+            "lost": lost, "gained": gained, "lost_pairs": lost_pairs, "mcnemar_p": p, "evidence": evidence,
+            "criteria": {k: cfg[k] for k in ("min_acc_gain", "min_dev_families", "min_gain_families", "family_alpha",
+                                             "min_gain_templates", "pair_tol", "nll_tol", "brier_tol", "ece_tol", "group_tol",
                                              "min_group_n", "max_lost_ratio", "max_lost_pair_ratio", "mcnemar_alpha")},
-            "failed": failed, "improved": not failed}
+            "failed": failed, "hold": hold, "verdict": verdict}
 
 
 def validate_candidate(c: dict):
@@ -1420,7 +1519,8 @@ def _dataset_fingerprint(root):
 
 def _code_shas():
     out = {"synth": core.code_sha()}
-    for rel in ("jevdistill/improvement_cycle.py", "jevdistill/synth_score.py"):
+    for rel in ("jevdistill/improvement_cycle.py", "jevdistill/pred_provenance.py", "jevdistill/expert_router.py",
+                "jevdistill/synth_score.py"):
         fp = os.path.join(core.ROOT, rel)
         if os.path.exists(fp):
             out[rel] = file_sha(fp)
